@@ -1,0 +1,14 @@
+# Public door for the audience audio mount.
+#
+# The mount binds 127.0.0.1. This proxy is what the internet talks to.
+# flush_interval -1 turns response buffering off. With buffering on, a
+# continuous stream is held and copied per listener, which is the failure
+# mode the tars.dj Caddyfile is written to avoid.
+
+example.com {
+	handle /stream* {
+		reverse_proxy 127.0.0.1:8000 {
+			flush_interval -1
+		}
+	}
+}

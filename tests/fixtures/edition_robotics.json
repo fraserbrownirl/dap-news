@@ -1,0 +1,14 @@
+{
+  "pulse": "robotics",
+  "room": "technology",
+  "editionAt": "2026-12-07T08:00:00Z",
+  "items": [
+    {
+      "id": "robotics-04",
+      "title": "Humanoid robot enters warehouse trials",
+      "synopsis": "A robotics company has begun testing its humanoid robot in a commercial warehouse.",
+      "whyItMatters": "The trial will examine whether the robot can sustain ordinary package-handling work.",
+      "url": "https://example.test/original"
+    }
+  ]
+}

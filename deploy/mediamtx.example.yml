@@ -1,0 +1,15 @@
+# Optional: RTMP ingest → HLS read for a broadcast front-end.
+# Point ffmpeg stream copy or OBS at rtmp://host:1935/live
+
+hls: yes
+hlsAddress: :8888
+hlsAllowOrigin: "*"
+hlsVariant: mpegts
+hlsSegmentDuration: 2s
+
+rtmp: yes
+rtmpAddress: :1935
+
+paths:
+  live:
+    source: publisher

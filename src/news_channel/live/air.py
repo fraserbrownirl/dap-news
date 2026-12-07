@@ -1,0 +1,228 @@
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from .preview import PreviewServer
+from .queue import EditionQueue
+
+log = logging.getLogger(__name__)
+
+
+def bundle_duration(bundle: dict) -> float:
+    channels = bundle.get("channels") or {}
+    if channels:
+        return max(timeline["duration"] for timeline in channels.values())
+    return bundle["timeline"]["duration"]
+
+
+class ChannelState:
+    def __init__(self, checkpoint_path: str | Path | None = None):
+        self.lock = threading.RLock()
+        self.current = None
+        self.pending = None
+        self.media = {}
+        self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
+
+    def publish(self, bundle: dict, generation: str, now: datetime) -> None:
+        with self.lock:
+            self.media.update(bundle["media"])
+            if self.current is None:
+                self.current = {
+                    "bundle": bundle,
+                    "generation": generation,
+                    "started": now,
+                    "replay_count": 0,
+                }
+            else:
+                self.pending = {
+                    "bundle": bundle,
+                    "generation": generation,
+                    "available": self._cycle_end(self.current, now),
+                }
+            self._checkpoint()
+
+    @staticmethod
+    def _cycle_end(current: dict, now: datetime) -> datetime:
+        duration = bundle_duration(current["bundle"])
+        elapsed = max(0.0, (now - current["started"]).total_seconds())
+        cycles = int(elapsed // duration) + 1
+        return current["started"] + timedelta(seconds=cycles * duration)
+
+    def snapshot(self, now: datetime) -> dict | None:
+        with self.lock:
+            if self.current is None:
+                return {
+                    "status": "preparing",
+                    "generation": "none",
+                    "position": 0,
+                    "replay": False,
+                    "channels": {},
+                    "default": "en",
+                    "timeline": {"beats": [], "duration": 0},
+                    "story": {},
+                    "media": self.media,
+                }
+            if self.pending and now >= self.pending["available"]:
+                self.current = {
+                    "bundle": self.pending["bundle"],
+                    "generation": self.pending["generation"],
+                    "started": now,
+                    "replay_count": 0,
+                }
+                self.pending = None
+                self._checkpoint()
+            current = self.current
+            duration = bundle_duration(current["bundle"])
+            elapsed = (now - current["started"]).total_seconds()
+            if elapsed >= duration:
+                cycles = int(elapsed // duration)
+                current["started"] += timedelta(seconds=cycles * duration)
+                current["replay_count"] += cycles
+                elapsed = (now - current["started"]).total_seconds()
+                self._checkpoint()
+            bundle = current["bundle"]
+            response = dict(bundle)
+            response["media"] = self.media
+            response.update(
+                {
+                    "generation": current["generation"],
+                    "position": max(0.0, elapsed),
+                    "replay": current["replay_count"] > 0,
+                    "status": "live",
+                }
+            )
+            return response
+
+    @property
+    def needs_program(self) -> bool:
+        with self.lock:
+            return self.current is None or self.pending is None
+
+    @property
+    def generation(self) -> str:
+        with self.lock:
+            return self.current["generation"] if self.current else "none"
+
+    def _checkpoint(self) -> None:
+        if not self.checkpoint_path or not self.current:
+            return
+        self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        data = {
+            "current": {
+                **self.current,
+                "started": self.current["started"].isoformat(),
+            },
+            "media": self.media,
+        }
+        temporary = self.checkpoint_path.with_suffix(".next")
+        temporary.write_text(json.dumps(data), encoding="utf-8")
+        temporary.replace(self.checkpoint_path)
+
+    def restore(self) -> bool:
+        if not self.checkpoint_path or not self.checkpoint_path.is_file():
+            return False
+        data = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
+        current = data["current"]
+        current["started"] = datetime.fromisoformat(current["started"])
+        self.current = current
+        self.media = data["media"]
+        return True
+
+
+class AirService:
+    def __init__(
+        self,
+        queue: EditionQueue,
+        source,
+        builder,
+        state: ChannelState,
+        poll_interval: float = 300,
+        freshness_sec: int = 7200,
+    ):
+        self.queue = queue
+        self.source = source
+        self.builder = builder
+        self.state = state
+        self.poll_interval = poll_interval
+        self.freshness_sec = freshness_sec
+        self.stop_event = threading.Event()
+        self.last_poll = 0.0
+        self.retry_after = 0.0
+        self.previous_generation = "none"
+
+    def poll_source(self, now: datetime) -> None:
+        editions = self.source()
+        if editions:
+            self.queue.observe(editions, now)
+
+    def prepare_next(self, now: datetime) -> bool:
+        if not self.state.needs_program or time.monotonic() < self.retry_after:
+            return False
+        edition = self.queue.claim_next(now, freshness_sec=self.freshness_sec)
+        if edition is None:
+            return False
+        try:
+            bundle = self.builder(edition)
+            if not self.queue.mark_ready(edition.id, bundle.get("artifact_path", "")):
+                return False
+        except Exception:
+            self.queue.retry(edition.id)
+            self.retry_after = time.monotonic() + min(60, self.poll_interval)
+            raise
+        selected = self.queue.next_ready(now, freshness_sec=self.freshness_sec)
+        if selected:
+            selected_edition, _artifact = selected
+            self.state.publish(bundle, selected_edition.id, now)
+        return True
+
+    def tick(self, now: datetime) -> None:
+        monotonic = time.monotonic()
+        if monotonic - self.last_poll >= self.poll_interval:
+            try:
+                self.poll_source(now)
+            finally:
+                self.last_poll = monotonic
+        self.prepare_next(now)
+        self.state.snapshot(now)
+        generation = self.state.generation
+        if generation != self.previous_generation:
+            if self.previous_generation != "none":
+                self.queue.finish(self.previous_generation)
+            self.previous_generation = generation
+
+    def run(self) -> None:
+        self.queue.recover()
+        while not self.stop_event.is_set():
+            try:
+                self.tick(datetime.now(UTC))
+            except Exception:
+                log.exception("Air iteration failed; retaining current coverage")
+            self.stop_event.wait(0.25)
+
+
+def serve_channel(
+    service: AirService,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+) -> None:
+    server = PreviewServer(
+        lambda: service.state.snapshot(datetime.now(UTC)),
+        host=host,
+        port=port,
+    )
+    server.start()
+    print(f"Alice's News nonstop channel: {server.url()}", flush=True)
+    worker = threading.Thread(target=service.run, daemon=True)
+    worker.start()
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        service.stop_event.set()
+    finally:
+        server.stop()

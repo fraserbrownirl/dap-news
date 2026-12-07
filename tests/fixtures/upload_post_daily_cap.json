@@ -1,0 +1,7 @@
+{
+  "success": false,
+  "message": "You have reached the daily posting cap on instagram. Used 50/50 in the last 24 hours. Consider scheduling for later.",
+  "platform": "instagram",
+  "used_last_24h": 50,
+  "cap": 50
+}

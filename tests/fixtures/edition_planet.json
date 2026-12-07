@@ -1,0 +1,14 @@
+{
+  "pulse": "weather-climate",
+  "room": "planet",
+  "editionAt": "2026-12-07T08:05:00Z",
+  "items": [
+    {
+      "id": "climate-02",
+      "title": "Coastal city expands storm defenses",
+      "synopsis": "A coastal city has opened a new flood barrier designed to protect homes and transport links during severe storms.",
+      "whyItMatters": "The project is intended to reduce disruption as extreme weather becomes more frequent.",
+      "url": "https://example.test/climate-report"
+    }
+  ]
+}

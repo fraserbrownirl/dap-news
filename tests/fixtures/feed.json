@@ -1,0 +1,46 @@
+{
+  "generated_at": "2026-12-04T07:00:00Z",
+  "count": 4,
+  "items": [
+    {
+      "id": "story-ai-1",
+      "headline": "Chipmaker unveils inference accelerator",
+      "why_it_matters": "Could cut datacenter power for LLM serving.",
+      "source_account": "Reuters",
+      "source_url": "https://example.com/ai-1",
+      "topics": ["ai"],
+      "published_at": "2026-12-04T06:50:00Z",
+      "engagement": { "likes": 120, "reposts": 40, "replies": 12, "views": 50000 }
+    },
+    {
+      "id": "story-world-1",
+      "headline": "Ceasefire talks resume in capital",
+      "why_it_matters": "Regional markets rose on the headline.",
+      "source_account": "AP",
+      "source_url": "https://example.com/world-1",
+      "topics": ["world"],
+      "published_at": "2026-12-04T06:40:00Z",
+      "engagement": { "likes": 90, "reposts": 20, "replies": 8, "views": 30000 }
+    },
+    {
+      "id": "story-ai-dup",
+      "headline": "Chipmaker unveils inference accelerator",
+      "why_it_matters": "Cross-listed in robotics feed.",
+      "source_account": "Reuters",
+      "source_url": "https://example.com/ai-1",
+      "topics": ["robotics"],
+      "published_at": "2026-12-04T06:45:00Z",
+      "engagement": { "likes": 30, "reposts": 5, "replies": 2, "views": 8000 }
+    },
+    {
+      "id": "story-ev-1",
+      "headline": "EV maker hits delivery record",
+      "why_it_matters": "Beat quarterly guidance.",
+      "source_account": "Bloomberg",
+      "source_url": "https://example.com/ev-1",
+      "topics": ["ev"],
+      "published_at": "2026-12-04T06:30:00Z",
+      "engagement": { "likes": 200, "reposts": 60, "replies": 25, "views": 120000 }
+    }
+  ]
+}

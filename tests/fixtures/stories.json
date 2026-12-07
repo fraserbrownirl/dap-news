@@ -1,0 +1,42 @@
+[
+  {
+    "id": "story-1",
+    "headline": "Chip lab ships a new inference card",
+    "summary": "The card targets cheaper model serving.",
+    "source_name": "Reuters",
+    "source_url": "https://example.com/story-1",
+    "topics": ["ai-industry"]
+  },
+  {
+    "id": "story-2",
+    "headline": "Talks resume in the capital",
+    "summary": "Markets rose on the headline.",
+    "source_name": "AP",
+    "source_url": "https://example.com/story-2",
+    "topics": ["world-news"]
+  },
+  {
+    "id": "story-3",
+    "headline": "Robotics firm opens a new plant",
+    "summary": "Production starts next quarter.",
+    "source_name": "Bloomberg",
+    "source_url": "https://example.com/story-3",
+    "topics": ["robotics"]
+  },
+  {
+    "id": "story-4",
+    "headline": "EV maker posts a delivery record, beating guidance",
+    "summary": "The quarter beat guidance.",
+    "source_name": "CNBC",
+    "source_url": "https://example.com/story-4",
+    "topics": ["tesla-ev"]
+  },
+  {
+    "id": "story-5",
+    "headline": "Security team patches a zero day",
+    "summary": "Hosts are told to update today.",
+    "source_name": "The Hacker News",
+    "source_url": "https://example.com/story-5",
+    "topics": ["cybersecurity"]
+  }
+]

@@ -1,0 +1,60 @@
+name = "dap-news"
+main = "cloudflare/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[assets]
+directory = "cloudflare/assets"
+
+[vars]
+SITE_ORIGIN = "https://dap.news"
+
+[[durable_objects.bindings]]
+name = "CHANNEL"
+class_name = "ChannelCoordinator"
+
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "dap-news-media"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChannelCoordinator"]
+
+[env.staging]
+name = "dap-news-staging"
+workers_dev = true
+
+[env.staging.vars]
+SITE_ORIGIN = "https://staging.dap.news"
+
+[[env.staging.durable_objects.bindings]]
+name = "CHANNEL"
+class_name = "ChannelCoordinator"
+
+[[env.staging.migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChannelCoordinator"]
+
+[[env.staging.r2_buckets]]
+binding = "MEDIA"
+bucket_name = "dap-news-media-staging"
+
+[env.production]
+name = "dap-news"
+routes = [{ pattern = "dap.news", custom_domain = true }]
+
+[env.production.vars]
+SITE_ORIGIN = "https://dap.news"
+
+[[env.production.durable_objects.bindings]]
+name = "CHANNEL"
+class_name = "ChannelCoordinator"
+
+[[env.production.migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChannelCoordinator"]
+
+[[env.production.r2_buckets]]
+binding = "MEDIA"
+bucket_name = "dap-news-media"

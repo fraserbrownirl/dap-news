@@ -1,0 +1,218 @@
+# Hourly AI News Channel — single source of settings
+
+news_pulse:
+  # Docs page: https://news-pulse-docs-4g7j.pages.grok.bot/
+  # Live API + RSS (linked from that page): Scobleizer News Pulse
+  docs_url: "https://news-pulse-docs-4g7j.pages.grok.bot/"
+  base_url: "https://presto-ferry-g7bz.here.now"
+  index_path: "/api/v1/index.json"
+  latest_path: "/api/v1/latest.json"
+  combined_rss_path: "/feeds/all.xml"
+  topic_rss_path: "/feeds/{slug}.xml"
+  prefer_json: true
+  request_timeout_sec: 30
+
+ingest:
+  story_count_min: 5
+  story_count_max: 8
+  stories_per_room: 4
+  topics:
+    - top-20
+    - world-news
+    - ai-industry
+    - ai-companies
+    - robotics
+    - tesla-ev
+    - cybersecurity
+  seen_store_path: "data/seen_stories.json"
+  seen_retention_days: 14
+
+# One stream. The desk throws to a room, the room briefs, the wheel moves on.
+rooms:
+  - id: desk
+    name: Desk
+    anchor: Alice
+    role: desk
+    pulses: [top-20]
+    color: "0x142033"
+    still: assets/rooms/desk.jpg
+  - id: world
+    name: World
+    anchor: Lena
+    role: room
+    pulses: [world-news]
+    color: "0x1C3048"
+    still: assets/rooms/world.jpg
+  - id: technology
+    name: Technology
+    anchor: Noah
+    role: room
+    pulses: [ai-industry, ai-companies, ai-community, ai-organizations, robotics, creative-ai]
+    color: "0x12343A"
+    still: assets/rooms/technology.jpg
+  - id: markets
+    name: Markets
+    anchor: Priya
+    role: room
+    pulses: [tesla-ev, crypto-web3, investor]
+    color: "0x2A2416"
+    still: assets/rooms/markets.jpg
+  - id: security
+    name: Security
+    anchor: Marcus
+    role: room
+    interrupt: true
+    pulses: [cybersecurity]
+    color: "0x2C1616"
+    still: assets/rooms/security.jpg
+  - id: planet
+    name: Planet
+    anchor: Sofia
+    role: room
+    pulses: [weather-climate, quantum-computing, brain-neuroscience]
+    color: "0x14281C"
+    still: assets/rooms/planet.jpg
+
+qvac:
+  worker: ["node", "worker/qvac.mjs"]
+  media_worker: ["node", "worker/qvac-media.mjs"]
+  text_profile: qwen3_5_9b_q4_k_m
+  speech_profile: supertonic3
+  image_profile: flux_2_klein_4b
+  deadlines_sec: {write: 120, localize: 120, speak: 300, plate: 300}
+
+script:
+  target_duration_sec: 240
+  seconds_per_story: 30
+  llm:
+    base_url: "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
+    api_key_env: "OPENAI_API_KEY"
+    model: "gpt-4o-mini"
+    temperature: 0.4
+
+translate:
+  languages:
+    - code: en
+      label: English
+      primary: true
+    - code: es
+      label: Español
+    - code: fr
+      label: Français
+
+tts:
+  sample_rate: 24000
+  voices:
+    en:
+      engine: kokoro
+      voice: af_heart
+    es:
+      engine: kokoro
+      voice: ef_dora
+    fr:
+      engine: piper
+      model_path: "models/piper/fr_FR-siwis-medium.onnx"
+  kokoro:
+    model_path: "models/kokoro"
+  piper:
+    binary: "piper"
+  mms:
+    model_id: "facebook/mms-tts-{lang}"
+
+visuals:
+  renderer: bulletin_ffmpeg
+  width: 1080
+  height: 1920
+  anchor_loop_path: "assets/anchor/idle_loop.mp4"
+  anchor_still_path: "assets/anchor/still.jpg"
+  waveform: true
+  brand_name: "Alice's News"
+
+encode:
+  video_codec: libx264
+  audio_codec: aac
+  audio_bitrate: "128k"
+  crf: 23
+  preset: veryfast
+
+stream:
+  output_dir: "output/hls"
+  bulletin_current_dir: "output/current"
+  segment_duration_sec: 4
+  playlist_size: 6
+  # HLS master with alternate audio (language selection in the picture).
+  hls_audio_groups: true
+  # Shared audio mount. One 128 kbit/s encode per language. burst_size is the
+  # pre-roll a new listener is handed (163840 bytes, the tars.dj Icecast
+  # burst: about 10 s at 128 kbit/s). queue_size is how far behind a listener
+  # may fall before they are dropped. max_clients caps slots; each listener
+  # costs 128 kbit/s of the one encode, not another encode.
+  bind: "127.0.0.1"
+  port: 8000
+  mount: "/stream"
+  burst_size: 163840
+  queue_size: 327680
+  max_clients: 4096
+
+clips:
+  enabled: true
+  width: 1080
+  height: 1920
+  output_dir: "output/clips"
+
+# Stored clips are MPEG-TS on R2. The rendered MP4 is deleted once that object exists.
+# Posting remuxes a temporary faststart MP4 and deletes it. Same rule as meme.tg.
+media:
+  r2:
+    account_id: "${R2_ACCOUNT_ID:-}"
+    bucket: "${R2_BUCKET:-}"
+    public_base: "${R2_PUBLIC_BASE:-}"
+    access_key_env: R2_ACCESS_KEY_ID
+    secret_key_env: R2_SECRET_ACCESS_KEY
+    prefix: "clips"
+
+# Post clips through Upload-Post (https://upload-post.com/es/). The hourly run only
+# enqueues. `news-channel distribute` sends, and a poster failure never touches the air.
+# Caps are Upload-Post's rolling 24h hard cap per connected account, from
+# https://docs.upload-post.com/guides/limit-of-uploads (read 2026-12-04).
+# A second account is a second channel with its own profile. X is the Free/Basic
+# cap; Professional is 20 and Advanced/Business is 30.
+distribute:
+  enabled: true
+  queue_path: "data/distribute_queue.json"
+  ledger_path: "data/distribute_ledger.json"
+  retain_days: 3
+  upload_post:
+    api_base: "https://api.upload-post.com"
+    api_key_env: "UPLOAD_POST_API_KEY"
+    profile: "${UPLOAD_POST_PROFILE:-}"
+  channels:
+    - id: x-en
+      platform: x
+      language: en
+      window_sec: 86400
+      window_cap: 10
+      poster: upload_post
+    - id: tiktok-en
+      platform: tiktok
+      language: en
+      window_sec: 86400
+      window_cap: 15
+      poster: upload_post
+    - id: youtube-en
+      platform: youtube
+      language: en
+      window_sec: 86400
+      window_cap: 30
+      poster: upload_post
+    - id: linkedin-en
+      platform: linkedin
+      language: en
+      window_sec: 86400
+      window_cap: 150
+      poster: upload_post
+
+paths:
+  work_dir: "output/work"
+  bulletins_dir: "output/bulletins"
+  logs_dir: "output/logs"

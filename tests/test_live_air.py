@@ -1,0 +1,112 @@
+from datetime import UTC, datetime, timedelta
+
+from news_channel.live.air import AirService, ChannelState
+from news_channel.live.editions import parse_latest
+from news_channel.live.queue import EditionQueue
+
+NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+
+
+def bundle(name, duration=10):
+    timeline = {
+        "story_id": name,
+        "headline": name,
+        "caption": name,
+        "room": "technology",
+        "language": "en",
+        "duration": duration,
+        "beats": [
+            {
+                "id": name + "-b0",
+                "start": 0,
+                "end": duration,
+                "text": name,
+                "image": f"media/{name}.png",
+                "audio": f"media/{name}.wav",
+            }
+        ],
+    }
+    return {
+        "timeline": timeline,
+        "story": {"title": name},
+        "media": {f"media/{name}.png": "/tmp/a.png", f"media/{name}.wav": "/tmp/a.wav"},
+    }
+
+
+def test_channel_promotes_only_at_boundary_and_replays_when_empty():
+    state = ChannelState()
+    state.publish(bundle("a"), "a", NOW)
+    assert state.snapshot(NOW + timedelta(seconds=5))["generation"] == "a"
+    state.publish(bundle("b"), "b", NOW + timedelta(seconds=5))
+    assert state.snapshot(NOW + timedelta(seconds=9))["generation"] == "a"
+    assert state.snapshot(NOW + timedelta(seconds=10))["generation"] == "b"
+    replay = state.snapshot(NOW + timedelta(seconds=25))
+    assert replay["generation"] == "b"
+    assert replay["replay"] is True
+    assert replay["position"] == 5
+
+
+def test_checkpoint_restores_current_generation(tmp_path):
+    path = tmp_path / "checkpoint.json"
+    state = ChannelState(path)
+    state.publish(bundle("a"), "a", NOW)
+    state.snapshot(NOW + timedelta(seconds=15))
+    restored = ChannelState(path)
+    assert restored.restore() is True
+    snapshot = restored.snapshot(NOW + timedelta(seconds=16))
+    assert snapshot["generation"] == "a"
+    assert snapshot["replay"] is True
+    assert snapshot["position"] == 6
+
+
+def edition(item_id, pulse):
+    return parse_latest(
+        {
+            "items": [
+                {
+                    "id": item_id,
+                    "pulse": pulse,
+                    "editionAt": "2026-12-07T11:00:00Z",
+                    "title": item_id,
+                    "synopsis": "Summary",
+                    "url": f"https://example.test/{item_id}",
+                }
+            ]
+        }
+    )[0]
+
+
+def test_air_prepares_next_while_current_is_playing(tmp_path):
+    editions = [edition("a", "robotics"), edition("b", "world-news")]
+    queue = EditionQueue(tmp_path / "queue.db")
+    state = ChannelState()
+    service = AirService(queue, lambda: editions, lambda current: bundle(current.id), state)
+    service.tick(NOW)
+    assert state.generation == editions[0].id
+    service.tick(NOW + timedelta(seconds=1))
+    assert state.generation == editions[0].id
+    assert state.pending["generation"] == editions[1].id
+
+
+def test_failed_build_keeps_replay_and_edition_retryable(tmp_path):
+    current = edition("a", "robotics")
+    queue = EditionQueue(tmp_path / "queue.db")
+    state = ChannelState()
+    calls = []
+
+    def build(edition):
+        calls.append(edition.id)
+        if len(calls) == 1:
+            raise RuntimeError("model failed")
+        return bundle(edition.id)
+
+    service = AirService(queue, lambda: [current], build, state)
+    try:
+        service.tick(NOW)
+    except RuntimeError:
+        pass
+    assert queue.states()[current.id] == "pending"
+    assert state.snapshot(NOW)["status"] == "preparing"
+    service.retry_after = 0
+    service.tick(NOW + timedelta(seconds=2))
+    assert state.generation == current.id

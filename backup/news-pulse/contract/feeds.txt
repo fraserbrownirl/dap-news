@@ -1,0 +1,23 @@
+All pulses — Scobleizer News Pulse	feeds/all.xml
+Innovation Newsletter — Scobleizer News Pulse	feeds/innovation-newsletter.xml
+Top 20 Right Now — Scobleizer News Pulse	feeds/top-20.xml
+AI Community Pulse — Scobleizer News Pulse	feeds/ai-community.xml
+AI Companies Pulse — Scobleizer News Pulse	feeds/ai-companies.xml
+AI Industry Pulse — Scobleizer News Pulse	feeds/ai-industry.xml
+AI Influencers Pulse — Scobleizer News Pulse	feeds/ai-influencers.xml
+AI Organizations Pulse — Scobleizer News Pulse	feeds/ai-organizations.xml
+Brain &amp; Neuroscience Pulse — Scobleizer News Pulse	feeds/brain-neuroscience.xml
+Creative AI Pulse — Scobleizer News Pulse	feeds/creative-ai.xml
+Crypto &amp; Web3 Pulse — Scobleizer News Pulse	feeds/crypto-web3.xml
+Cybersecurity Pulse — Scobleizer News Pulse	feeds/cybersecurity.xml
+Developer &amp; Designer Pulse — Scobleizer News Pulse	feeds/developer-designer.xml
+General Tech Pulse — Scobleizer News Pulse	feeds/general-tech.xml
+Investor Pulse — Scobleizer News Pulse	feeds/investor.xml
+PR &amp; Comms Pulse — Scobleizer News Pulse	feeds/pr-comms.xml
+Quantum Computing Pulse — Scobleizer News Pulse	feeds/quantum-computing.xml
+Robotics Pulse — Scobleizer News Pulse	feeds/robotics.xml
+Spatial Computing Pulse — Scobleizer News Pulse	feeds/spatial-computing.xml
+Tesla &amp; EV Pulse — Scobleizer News Pulse	feeds/tesla-ev.xml
+Weather &amp; Climate Pulse — Scobleizer News Pulse	feeds/weather-climate.xml
+World News Pulse — Scobleizer News Pulse	feeds/world-news.xml
+X &amp; SpaceX Insiders Pulse — Scobleizer News Pulse	feeds/x-spacex-insiders.xml

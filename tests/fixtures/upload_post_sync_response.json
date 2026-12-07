@@ -1,0 +1,22 @@
+{
+  "success": true,
+  "results": {
+    "instagram": {
+      "success": true,
+      "url": "https://instagram.com/p/...",
+      "container_id": "1789...",
+      "video_was_transcoded": true,
+      "changes": {},
+      "prevalidation_metadata": {}
+    },
+    "linkedin": {
+      "success": false,
+      "error": "Expired access token"
+    }
+  },
+  "usage": {
+    "count": 12,
+    "limit": 100,
+    "last_reset": "2025-09-01T10:00:00.000Z"
+  }
+}

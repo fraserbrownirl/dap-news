@@ -1,0 +1,207 @@
+from __future__ import annotations
+
+import json
+import sys
+import time
+from pathlib import Path
+
+from .pipeline import build_english_document, produce, request_json
+from .types import Story
+from .worker import QvacWorker, WorkerError
+
+
+def default_worker_factory(worker_path: str | None, timeout: float):
+    return QvacWorker(worker_path=worker_path, timeout=timeout)
+
+
+def read_story(path: str) -> Story:
+    story_path = Path(path)
+    try:
+        return Story.from_dict(json.loads(story_path.read_text(encoding="utf-8")))
+    except (OSError, json.JSONDecodeError, ValueError) as err:
+        raise ValueError(f"cannot read story {story_path}: {err}") from err
+
+
+def write_english(story: Story, worker, timeout: float | None):
+    return build_english_document(
+        story,
+        request_json(
+            worker,
+            {
+                "op": "write",
+                "story": {
+                    "id": story.id,
+                    "title": story.title,
+                    "synopsis": story.synopsis,
+                    "whyItMatters": story.why_it_matters,
+                    "url": story.url,
+                    "pulse": story.pulse,
+                    "room": story.room,
+                },
+            },
+            timeout=timeout,
+        ),
+    )
+
+
+def run_beats(args, worker_factory=None) -> int:
+    try:
+        story = read_story(args.story)
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+    started = time.monotonic()
+    factory = worker_factory or default_worker_factory
+    worker = factory(args.worker, args.timeout or 600.0)
+    try:
+        worker.start()
+        english, localized = produce(story, worker, language=args.language, timeout=args.timeout)
+    except (WorkerError, ValueError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+    finally:
+        worker.close()
+    output_dir = Path(args.output_dir)
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        en_path = output_dir / "en.json"
+        localized_path = output_dir / f"{args.language}.json"
+        en_path.write_text(
+            json.dumps(english.to_dict(), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        localized_path.write_text(
+            json.dumps(localized.to_dict(), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as err:
+        print(f"error: cannot write output: {err}", file=sys.stderr)
+        return 1
+    print(f"wrote {en_path}")
+    print(f"wrote {localized_path}")
+    print(f"elapsed: {time.monotonic() - started:.1f}s")
+    return 0
+
+
+def serve_bundle(bundle, args) -> int:
+    from .preview import PreviewServer
+
+    server = PreviewServer(bundle, host=args.host, port=args.port)
+    try:
+        server.start()
+    except OSError as err:
+        print(f"error: cannot bind {args.host}:{args.port}: {err}", file=sys.stderr)
+        return 1
+    print(f"[preview] Alice's News preview: {server.url()}")
+    print("[preview] Ctrl-C stops")
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
+    return 0
+
+
+def run_preview(args) -> int:
+    from .broadcast import MediaError
+    from .preview import load_bundle
+    from .producer import produce_stories
+
+    if getattr(args, "serve_existing", False):
+        try:
+            bundle = load_bundle(args.assets_dir)
+        except (OSError, ValueError, KeyError) as err:
+            print(f"error: cannot load preview bundle: {err}", file=sys.stderr)
+            return 1
+        return serve_bundle(bundle, args)
+    try:
+        stories = [read_story(path) for path in [args.story, *args.next_story]]
+        languages = (
+            [value.strip() for value in args.languages.split(",") if value.strip()]
+            if getattr(args, "languages", None)
+            else [args.language]
+        )
+        bundle = produce_stories(
+            stories,
+            args.assets_dir,
+            languages,
+            worker_path=args.worker,
+            media_worker_path=args.media_worker,
+            timeout=args.timeout,
+        )
+    except (WorkerError, MediaError, ValueError) as err:
+        print(f"error: production failed: {err}", file=sys.stderr)
+        return 1
+    print(f"[preview] {len(stories)} stories, {len(languages)} languages")
+    print(f"[preview] timeline written to {Path(args.assets_dir) / 'timeline.json'}")
+    if args.no_serve:
+        print(f"[preview] artifacts written to {args.assets_dir}")
+        return 0
+    return serve_bundle(bundle, args)
+
+
+def run_air(args, config) -> int:
+    from .air import AirService, ChannelState, serve_channel
+    from .editions import fetch_editions, load_edition
+    from .preview import load_bundle
+    from .producer import produce_stories
+    from .queue import EditionQueue
+
+    fixtures = [load_edition(path) for path in args.edition_file]
+    if not fixtures and not args.live:
+        print("error: supply --edition-file or --live", file=sys.stderr)
+        return 1
+
+    def source():
+        editions = list(fixtures)
+        if args.live:
+            editions.extend(fetch_editions(config))
+        if args.pulse:
+            editions = [edition for edition in editions if edition.pulse == args.pulse]
+        return editions
+
+    output = Path(args.output_dir)
+    publisher = None
+    if args.publish_url:
+        if not args.publish_token_file:
+            print("error: --publish-token-file is required with --publish-url", file=sys.stderr)
+            return 1
+        from .publisher import CloudflarePublisher
+
+        publisher = CloudflarePublisher(
+            args.publish_url,
+            Path(args.publish_token_file).read_text(encoding="utf-8").strip(),
+        )
+    languages = [value.strip() for value in args.languages.split(",") if value.strip()]
+    queue = EditionQueue(output / "editions.sqlite")
+    state = ChannelState(output / "checkpoint.json")
+    state.restore()
+
+    def build(edition):
+        directory = output / "editions" / edition.id
+        if (directory / "channel.json").is_file():
+            bundle = load_bundle(directory)
+            bundle["artifact_path"] = str(directory)
+        else:
+            bundle = produce_stories(
+                list(edition.items),
+                directory,
+                languages,
+                timeout=args.timeout,
+            )
+        if publisher:
+            bundle = publisher.publish(bundle, edition.id)
+        return bundle
+
+    service = AirService(
+        queue,
+        source,
+        build,
+        state,
+        poll_interval=args.poll_interval,
+        freshness_sec=args.freshness_sec,
+    )
+    serve_channel(service, host=args.host, port=args.port)
+    return 0
