@@ -106,3 +106,10 @@ def test_latest_outage_falls_back_to_topic_rss_and_records_source_notes(monkeypa
     assert editions[0].raw["index"]["license"] == "Exact license wording"
     assert editions[0].raw["retrievedAt"]
     assert "https://source.test/feeds/robotics.xml" in requests
+
+
+def test_room_mapping_respects_configured_rooms_exclusively():
+    config = {"rooms": [{"id": "custom", "pulses": ["robotics"]}]}
+    data = {"items": [row("a", "robotics"), row("b", "world-news")]}
+    editions = parse_latest(data, config=config)
+    assert [(e.pulse, e.room) for e in editions] == [("robotics", "custom")]

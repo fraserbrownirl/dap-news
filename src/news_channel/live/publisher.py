@@ -17,9 +17,12 @@ class PublishError(RuntimeError):
 
 
 def media_type(name: str) -> str:
-    # Python guesses audio/mp4a-latm for .m4a; browsers expect audio/mp4.
-    if name.lower().endswith(".m4a"):
+    lower = name.lower()
+    # Python guesses audio/mp4a-latm for .m4a and may omit .webp; browsers expect standard types.
+    if lower.endswith(".m4a"):
         return "audio/mp4"
+    if lower.endswith(".webp"):
+        return "image/webp"
     return mimetypes.guess_type(name)[0] or "application/octet-stream"
 
 
@@ -112,6 +115,10 @@ class CloudflarePublisher:
             "bytes": len(content),
             "sha256": digest,
         }
+
+    def channel_status(self) -> dict:
+        response = self._request("GET", "/api/channel", params={"view": "status"})
+        return response.json()
 
     def publish(self, bundle: dict, generation: str, *, edition: Edition | None = None) -> dict:
         remote = copy.deepcopy(bundle)

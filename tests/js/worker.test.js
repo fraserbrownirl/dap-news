@@ -312,3 +312,69 @@ test('media uploads are immutable and identical retries are idempotent', async (
   assert.equal(legacyRetry.status, 200);
   assert.equal((await legacyRetry.json()).idempotent, true);
 });
+
+
+test('unpromoted pending edition is never silently overwritten and status exposes its generation', async () => {
+  const bucket = new FakeR2();
+  seedEdition(bucket, 'edition-1');
+  seedEdition(bucket, 'edition-2');
+  seedEdition(bucket, 'edition-3');
+  const ctx = context();
+  const coordinator = new ChannelCoordinator(ctx, { MEDIA: bucket });
+  assert.equal((await coordinator.fetch(publishRequest(descriptor('edition-1')))).status, 200);
+  assert.equal(
+    (await coordinator.fetch(publishRequest({ ...descriptor('edition-2', '2026-12-07T13:00:00Z'), pulse: 'climate' }))).status,
+    200,
+  );
+  const status = await (await coordinator.fetch(new Request('https://coordinator/channel?view=status'))).json();
+  assert.equal(status.next.generation, 'edition-2');
+
+  // While edition-2 is still unpromoted, edition-3 must be rejected rather than silently overwriting it.
+  const conflict = await coordinator.fetch(
+    publishRequest({ ...descriptor('edition-3', '2026-12-07T14:00:00Z'), pulse: 'world' }),
+  );
+  assert.equal(conflict.status, 409);
+  assert.equal(ctx.values.get('pending').generation, 'edition-2');
+});
+
+
+test('stale timestamp check compares instants across Z and +00:00 and rejects bad payloads', async () => {
+  const bucket = new FakeR2();
+  seedEdition(bucket, 'edition-1');
+  seedEdition(bucket, 'edition-2');
+  const coordinator = new ChannelCoordinator(context(), { MEDIA: bucket });
+  assert.equal((await coordinator.fetch(publishRequest(descriptor('edition-1', '2026-12-08T06:25:00Z')))).status, 200);
+
+  // Same instant with +00:00 must NOT be treated as earlier than Z.
+  const sameInstant = { ...descriptor('edition-2', '2026-12-08T06:25:00+00:00') };
+  assert.equal((await coordinator.fetch(publishRequest(sameInstant))).status, 200);
+
+  const malformed = await coordinator.fetch(new Request('https://coordinator/publish', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{bad',
+  }));
+  assert.equal(malformed.status, 400);
+
+  const badProvenance = { ...descriptor('edition-3'), sourceNotes: 'https://channel.test/media/recovery/state.json' };
+  assert.equal((await coordinator.fetch(publishRequest(badProvenance))).status, 400);
+});
+
+
+test('public media serves editions/keep with single GET and hides internal prefixes', async () => {
+  const bucket = new FakeR2();
+  bucket.seed('editions/edition-1/image.webp', 'webp-bytes', 'image/webp');
+  bucket.seed('recovery/state.json', '{"secret":false}', 'application/json');
+  let heads = 0;
+  const origHead = bucket.head.bind(bucket);
+  bucket.head = async (key) => { heads += 1; return origHead(key); };
+  const env = { MEDIA: bucket, ASSETS: { fetch: async () => new Response('asset') } };
+
+  const ok = await worker.fetch(new Request('https://channel.test/media/editions/edition-1/image.webp'), env);
+  assert.equal(ok.status, 200);
+  assert.equal(await ok.text(), 'webp-bytes');
+  assert.equal(heads, 0, 'non-range GET must not issue an extra R2 head()');
+
+  const hidden = await worker.fetch(new Request('https://channel.test/media/recovery/state.json'), env);
+  assert.equal(hidden.status, 404);
+});

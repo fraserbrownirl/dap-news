@@ -14,11 +14,13 @@
   let initialized = false;
   let playIntent = true;
   let loadToken = 0;
+  let switching = false;
   let needsRecovery = false;
   let connectionError = false;
   let pollFailures = 0;
   let pollTimer = null;
   let polling = false;
+  let frameId = 0;
   let metricsGeneration;
   let nextEdition = null;
 
@@ -276,7 +278,10 @@
       const timeout = setTimeout(() => finish(new Error("Narration media timed out")), 15000);
       const loaded = () => finish();
       const seek = () => {
-        if (position > 0) element.currentTime = Math.min(position, Math.max(0, element.duration - 0.01));
+        if (position > 0 && Number.isFinite(element.duration) && element.duration > 0) {
+          const wrapped = position >= element.duration ? position % element.duration : position;
+          element.currentTime = Math.min(wrapped, Math.max(0, element.duration - 0.01));
+        }
       };
       const failed = () => finish(new Error("Narration media could not be loaded"));
       function finish(error) {
@@ -321,15 +326,20 @@
       currentLanguage = language;
       currentGeneration = data.generation || "preview";
       timeline = target;
+      updateLanguageMenu(data.channels);
       el("langLabel").textContent = labels[language] || language;
       document.querySelectorAll("#langMenu [data-value]").forEach((option) => {
         option.setAttribute("aria-selected", String(option.dataset.value === language));
       });
       try { localStorage.setItem("dap:language", language); } catch {}
-      updateLanguageMenu(data.channels);
       updateMetrics(data);
       buildReader();
+      switching = true;
+      try {
         await loadMetadata(audio, target.beats[0].audio, position);
+      } finally {
+        switching = false;
+      }
       if (token !== loadToken) return false;
       if (playIntent) {
         try {
@@ -351,13 +361,14 @@
       if (previous) {
         channelData = previous.data;
         currentLanguage = previous.language;
-        currentGeneration = previous.data.generation;
+        currentGeneration = previous.data.generation || "preview";
         timeline = previous.data.channels[previous.language];
         el("langLabel").textContent = labels[previous.language] || previous.language;
         document.querySelectorAll("#langMenu [data-value]").forEach((option) => {
           option.setAttribute("aria-selected", String(option.dataset.value === previous.language));
         });
         buildReader();
+        switching = true;
         try {
           await loadMetadata(audio, previous.source, previous.position);
           if (previous.shouldPlay) await audio.play();
@@ -365,12 +376,14 @@
           needsRecovery = true;
           fail(`Narration reconnect failed: ${rollbackError.message}`, true);
           return false;
+        } finally {
+          switching = false;
         }
       } else {
         needsRecovery = true;
       }
       fail(`Could not load ${labels[language] || language}. ${error.message}`);
-        updateControls();
+      updateControls();
       sync();
       return false;
     }
@@ -431,7 +444,7 @@
         await selectLanguage(language, data.position || 0, data);
       } else if (channelData) {
         channelData = { ...channelData, ...status, channels: channelData.channels };
-          }
+      }
       if (connectionError) clearError();
     } catch (error) {
       pollFailures += 1;
@@ -477,12 +490,28 @@
       audio.pause();
     }
   });
-  audio.addEventListener("play", () => { playIntent = true; clearError(); updateControls(); });
-  audio.addEventListener("pause", updateControls);
+  function startLoop() {
+    if (frameId || audio.paused || document.hidden) return;
+    frameId = requestAnimationFrame(function frame() {
+      frameId = 0;
+      sync();
+      if (!audio.paused && !document.hidden) startLoop();
+    });
+  }
+
+  function stopLoop() {
+    if (!frameId) return;
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(frameId);
+    frameId = 0;
+  }
+
+  audio.addEventListener("play", () => { playIntent = true; clearError(); updateControls(); startLoop(); });
+  audio.addEventListener("pause", () => { stopLoop(); updateControls(); });
   ["timeupdate", "seeked", "play", "pause", "loadedmetadata"].forEach((event) => {
     audio.addEventListener(event, sync);
   });
   audio.addEventListener("error", () => {
+    if (switching) return;
     needsRecovery = true;
     fail("Narration media was interrupted. Reconnecting…", true);
     schedulePoll(0);
@@ -558,25 +587,26 @@
     if (!event.target.closest(".languages")) closeMenu();
   });
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && initialized) {
+    if (document.hidden) {
+      stopLoop();
+    } else if (initialized) {
       if (playIntent && audio.paused) resumeLive();
-      else poll();
+      else {
+        if (!audio.paused) startLoop();
+        poll();
+      }
     }
   });
-  window.addEventListener("resize", fit);
+  window.addEventListener("resize", () => { fit(); sync(); });
   fit();
   updateControls();
-  requestAnimationFrame(function frame() {
-    sync();
-    requestAnimationFrame(frame);
-  });
   loadChannel().then(async (data) => {
     if (!Object.keys(data.channels || {}).length) {
       channelData = data;
       currentGeneration = data.generation || "none";
       el("nextRoom").textContent = "Preparing the first edition…";
       el("remaining").textContent = "—";
-        return;
+      return;
     }
     channelData = data;
     updateLanguageMenu(data.channels);

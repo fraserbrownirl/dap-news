@@ -109,6 +109,31 @@ def test_close_kills_child(monkeypatch):
     assert proc.poll() is not None
 
 
+FAKE_NODE_HANG_THEN_ANSWER = r"""
+import json, sys, time
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["op"] == "hang":
+        time.sleep(60)
+    sys.stdout.write(json.dumps({"id": req["id"], "ok": True, "result": {"path": "/tmp/ok.png"}}) + "\n")
+    sys.stdout.flush()
+"""
+
+
+def test_requests_after_a_timeout_reach_a_fresh_media_child(monkeypatch):
+    client, popen_factory = _fake_worker(FAKE_NODE_HANG_THEN_ANSWER)
+    monkeypatch.setattr(subprocess, "Popen", popen_factory)
+    try:
+        with pytest.raises(WorkerError, match="timed out"):
+            client.request({"op": "hang"}, timeout=0.3)
+        for _ in range(3):
+            response = client.request({"op": "plate"}, timeout=5)
+            assert response["ok"] is True
+            assert response["result"]["path"] == "/tmp/ok.png"
+    finally:
+        client.close()
+
+
 # --- preview server -------------------------------------------------------
 
 

@@ -49,7 +49,7 @@ plist = {
     "RunAtLoad": True,
     "KeepAlive": True,
     "ThrottleInterval": 10,
-    "ProcessType": "Background",
+    "ProcessType": "Standard",
     "StandardOutPath": str(Path(root) / "output/logs/air-24-7.log"),
     "StandardErrorPath": str(Path(root) / "output/logs/air-24-7.log"),
 }

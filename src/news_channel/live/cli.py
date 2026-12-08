@@ -199,9 +199,26 @@ def run_air(args, config) -> int:
                 "room": edition.room,
             }
         )
-        if publisher:
-            bundle = publisher.publish(bundle, edition.id, edition=edition)
         return bundle
+
+    def publish_remote(bundle, edition):
+        if publisher is None:
+            return bundle
+        from .publisher import PublishError
+
+        status = publisher.channel_status()
+        pending = status.get("next")
+        if (
+            pending
+            and status.get("generation") != edition.id
+            and pending.get("generation") != edition.id
+        ):
+            remaining = pending.get("in")
+            wait = f" ({remaining:.0f}s remaining)" if isinstance(remaining, (int, float)) else ""
+            raise PublishError(
+                f"Cloudflare pending slot already occupied by {pending.get('pulse')}{wait}"
+            )
+        return publisher.publish(bundle, edition.id, edition=edition)
 
     service = AirService(
         queue,
@@ -211,6 +228,7 @@ def run_air(args, config) -> int:
         poll_interval=args.poll_interval,
         freshness_sec=args.freshness_sec,
         editions_dir=output / "editions",
+        publisher=publish_remote if publisher else None,
     )
     serve_channel(service, host=args.host, port=args.port)
     return 0

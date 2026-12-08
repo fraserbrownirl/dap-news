@@ -4,7 +4,7 @@ Read [README.md](README.md) for the exact operator commands and [PRD.md](PRD.md)
 
 ## Current product and safety
 
-The working MVP is a browser-composed channel with local QVAC text, localization, speech, and beat imagery. Production currently publishes one AAC (`.m4a`) narration file per language per edition, not HLS; beat WAVs remain the timing source, and the WAV is published only if ffmpeg is missing or fails. Viewers use Cloudflare only; they never contact the producer.
+The working MVP is a browser-composed channel with local QVAC text, localization, speech, and beat imagery. Production currently publishes one AAC (`.m4a`) narration file per language per edition (not HLS; beat WAVs remain the timing source, and the WAV is published only if ffmpeg is missing or fails) and WebP beat illustrations (falling back to PNG if ffmpeg is missing or fails). Viewers use Cloudflare only; they never contact the producer.
 
 Production is live at `https://dap.news`. Use staging for publication and recovery tests. Never point fixture editions or smoke tests at production. Do not deploy straight to production without staging evidence.
 
@@ -14,7 +14,7 @@ Publisher tokens live in Cloudflare secrets and gitignored mode-0600 files under
 
 ## Editorial input and scheduling
 
-One complete topic-feed edition occupies one newsroom visit. Preserve every accepted item in source order and never interrupt a visit. Keep only the newest unstarted edition per pulse, select ready pulses round-robin, apply expiry before preparation and scheduling, and record the original edition time in replay descriptors. The browser never shows a replay label (owner decision, 8 December 2026).
+One complete topic-feed edition occupies one newsroom visit. Preserve every accepted item in source order and never interrupt a visit. Keep only the newest unstarted edition per pulse, claim and schedule pulses round-robin (with a bounded per-edition retry cap), apply expiry before preparation and scheduling, and record the original edition time in replay descriptors. The browser never shows a replay label (owner decision, 8 December 2026).
 
 Use the configured News Pulse base URL. Read exact license wording from `/api/v1/index.json`, prefer `/api/v1/latest.json`, and fall back per topic to `/feeds/{slug}.xml` when latest JSON fails or omits a topic. Use combined RSS only when pulse and edition identity are unambiguous. Preserve raw source snapshots, canonical item identity, and original reporting links. Write `edition.json`, `source.json`, and `source-notes.json` for every prepared edition.
 
@@ -38,7 +38,7 @@ The current browser player uses real HTML text, cached images, and range-capable
 
 Poll lightweight status (about every 30 s with jitter, plus just after `next.in` and when the edition loops), not the full multilingual descriptor. Load a new generation's immutable descriptor from `/api/channel?generation=<id>` (served from R2); ask the coordinator for its full descriptor only for media recovery. Status reads must never write coordinator storage. Keep the deployed player in `cloudflare/assets/` identical to the loopback player in `src/news_channel/live/player/`; the synchronization command and tests are in README.
 
-Publish immutable bytes before descriptors. Verify public media with a cache-busted HEAD and expected byte size, include SHA-256 hashes, and submit complete authenticated generations only. Reused generation IDs must be idempotent for identical content and rejected for different content. Failed preparation or publication preserves the current public generation. Keep outer Worker and Durable Object versions compatible during deferred updates; use the documented one-off immediate mode only when a correctness update cannot wait.
+Publish immutable bytes before descriptors. Verify public media with a cache-busted HEAD and expected byte size, include SHA-256 hashes, and submit complete authenticated generations only. Reused generation IDs must be idempotent for identical content and rejected for different content; an unpromoted pending generation must not be overwritten. Failed preparation or publication preserves the current public generation. Keep outer Worker and Durable Object versions compatible during deferred updates; use the documented one-off immediate mode only when a correctness update cannot wait.
 
 R2 lifecycle owns ordinary edition expiry. `keep/`, `recovery/`, and `descriptors/` are intentionally permanent. Keep a verified emergency replay under `keep/`; coordinator reconstruction uses committed R2 state or that emergency replay. Ordinary application paths issue no R2 deletes. Preview, legacy video, and distribution failures remain isolated from live playout.
 

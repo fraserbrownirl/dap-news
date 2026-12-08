@@ -12,7 +12,33 @@ import {
   TTS_MULTILINGUAL_SUPERTONIC3_Q8_0,
   unloadModel,
 } from '@qvac/sdk';
-import { createWavHeader, int16ArrayToBuffer } from '../node_modules/@qvac/sdk/dist/examples/tts/utils.js';
+
+function createWavHeader(dataLength, sampleRate) {
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + dataLength, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(dataLength, 40);
+  return header;
+}
+
+function int16ArrayToBuffer(samples) {
+  const buffer = Buffer.alloc(samples.length * 2);
+  for (let i = 0; i < samples.length; i += 1) {
+    const value = Math.max(-32768, Math.min(32767, Math.round(samples[i] ?? 0)));
+    buffer.writeInt16LE(value, i * 2);
+  }
+  return buffer;
+}
 
 const log = (message) => process.stderr.write(`[qvac-media] ${message}\n`);
 const respond = (response) => process.stdout.write(`${JSON.stringify(response)}\n`);

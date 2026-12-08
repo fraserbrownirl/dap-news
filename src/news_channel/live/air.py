@@ -14,7 +14,7 @@ from .queue import EditionQueue
 log = logging.getLogger(__name__)
 
 # Local edition folders that can never air again. Published media lives in R2.
-FINISHED_STATES = {"aired", "expired", "superseded"}
+FINISHED_STATES = {"aired", "expired", "failed", "superseded"}
 KEEP_LOCAL_DAYS = 3
 
 
@@ -33,9 +33,16 @@ class ChannelState:
         self.media = {}
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
 
+    def _refresh_media(self) -> None:
+        media = {}
+        if self.current:
+            media.update(self.current["bundle"].get("media") or {})
+        if self.pending:
+            media.update(self.pending["bundle"].get("media") or {})
+        self.media = media
+
     def publish(self, bundle: dict, generation: str, now: datetime) -> None:
         with self.lock:
-            self.media.update(bundle["media"])
             if self.current is None:
                 self.current = {
                     "bundle": bundle,
@@ -49,6 +56,7 @@ class ChannelState:
                     "generation": generation,
                     "available": self._cycle_end(self.current, now),
                 }
+            self._refresh_media()
             self._checkpoint()
 
     @staticmethod
@@ -80,6 +88,7 @@ class ChannelState:
                     "replay_count": 0,
                 }
                 self.pending = None
+                self._refresh_media()
                 self._checkpoint()
             current = self.current
             duration = bundle_duration(current["bundle"])
@@ -147,7 +156,7 @@ class ChannelState:
             pending["available"] = datetime.fromisoformat(pending["available"])
         self.current = current
         self.pending = pending
-        self.media = data["media"]
+        self._refresh_media()
         return True
 
 
@@ -162,50 +171,66 @@ class AirService:
         freshness_sec: int = 7200,
         editions_dir: str | Path | None = None,
         keep_local_days: float = KEEP_LOCAL_DAYS,
+        publisher=None,
+        clock=None,
     ):
         self.queue = queue
         self.source = source
         self.builder = builder
+        self.publisher = publisher
         self.state = state
         self.poll_interval = poll_interval
         self.freshness_sec = freshness_sec
         self.stop_event = threading.Event()
         self.last_poll = 0.0
         self.retry_after = 0.0
-        self.previous_generation = "none"
+        self.previous_generation = state.generation
         self.editions_dir = Path(editions_dir) if editions_dir else None
         self.keep_local_seconds = keep_local_days * 86400
+        self._clock = clock
+
+    def _now(self, fallback: datetime | None = None) -> datetime:
+        if self._clock is not None:
+            return self._clock()
+        return fallback if fallback is not None else datetime.now(UTC)
 
     def poll_source(self, now: datetime) -> None:
         editions = self.source()
         if editions:
             self.queue.observe(editions, now)
 
-    def prepare_next(self, now: datetime) -> bool:
+    def prepare_next(self, now: datetime | None = None) -> bool:
         if not self.state.needs_program or time.monotonic() < self.retry_after:
             return False
+        started_at = self._now(now)
         claimed = None
         try:
-            candidate = self.queue.ready_candidate(now, freshness_sec=self.freshness_sec)
+            candidate = self.queue.ready_candidate(started_at, freshness_sec=self.freshness_sec)
             if candidate:
                 edition, _artifact = candidate
             else:
-                claimed = self.queue.claim_next(now, freshness_sec=self.freshness_sec)
+                claimed = self.queue.claim_next(started_at, freshness_sec=self.freshness_sec)
                 if claimed is None:
                     return False
                 edition = claimed
             bundle = self.builder(edition)
-            if claimed is not None and not self.queue.mark_ready(
-                edition.id, bundle.get("artifact_path", "")
-            ):
+            finished_at = self._now(now)
+            if claimed is not None:
+                if not self.queue.mark_ready(edition.id, bundle.get("artifact_path", "")):
+                    return False
+                claimed = None
+            if not self.queue.is_ready(edition.id, finished_at, freshness_sec=self.freshness_sec):
                 return False
+            if self.publisher is not None:
+                bundle = self.publisher(bundle, edition)
+                finished_at = self._now(now)
             selected = self.queue.next_ready(
-                now,
+                finished_at,
                 freshness_sec=self.freshness_sec,
                 edition_id=edition.id,
             )
             if selected:
-                self.state.publish(bundle, edition.id, now)
+                self.state.publish(bundle, edition.id, finished_at)
             return True
         except Exception:
             if claimed is not None:
@@ -213,15 +238,15 @@ class AirService:
             self.retry_after = time.monotonic() + min(60, self.poll_interval)
             raise
 
-    def tick(self, now: datetime) -> None:
+    def tick(self, now: datetime | None = None) -> None:
         monotonic = time.monotonic()
         if monotonic - self.last_poll >= self.poll_interval:
             try:
-                self.poll_source(now)
+                self.poll_source(self._now(now))
             finally:
                 self.last_poll = monotonic
         self.prepare_next(now)
-        self.state.snapshot(now)
+        self.state.snapshot(self._now(now))
         generation = self.state.generation
         if generation != self.previous_generation:
             if self.previous_generation != "none":
@@ -262,7 +287,7 @@ class AirService:
         self.queue.recover()
         while not self.stop_event.is_set():
             try:
-                self.tick(datetime.now(UTC))
+                self.tick()
             except Exception:
                 log.exception("Air iteration failed; retaining current coverage")
             self.stop_event.wait(0.25)

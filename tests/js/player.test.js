@@ -276,4 +276,20 @@ test('deployed and loopback player files remain synchronized', () => {
     const local = readFileSync(new URL(`src/news_channel/live/player/${name}`, root));
     assert.ok(local.equals(deployed), `${name} differs between deployed and loopback players`);
   }
+  assert.ok(html.length < 60000, `index.html should stay lean without unused fonts, got ${html.length}`);
+  assert.doesNotMatch(html, /font-family:Narrow/);
+});
+
+
+test('shorter language wraps position instead of clamping to the end of the file', async () => {
+  const app = await boot();
+  const { document } = app.window;
+  const audio = document.getElementById('audio');
+  const next = channel('generation-wrap');
+  next.position = 25; // Longer than English (20s) because Spanish is 30s.
+  app.setData(next);
+  await app.timers.at(-1).callback();
+  await settle();
+
+  assert.equal(audio.currentTime, 5);
 });

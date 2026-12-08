@@ -188,3 +188,95 @@ def test_finished_local_editions_are_removed_after_the_grace_period(tmp_path):
         "ready-old",
         "unknown-old",
     ]
+
+
+def test_slow_build_uses_post_build_clock_and_evicts_old_media(tmp_path):
+    current = NOW
+    editions = [edition("a", "robotics"), edition("b", "world-news"), edition("c", "cybersecurity")]
+    queue = EditionQueue(tmp_path / "queue.db")
+    state = ChannelState(tmp_path / "checkpoint.json")
+
+    def slow_build(item):
+        nonlocal current
+        # Simulate a 35-minute build while a 600s edition is airing.
+        current = current + timedelta(minutes=35)
+        return bundle(item.id, duration=600)
+
+    service = AirService(
+        queue,
+        lambda: editions,
+        slow_build,
+        state,
+        freshness_sec=86400,
+        clock=lambda: current,
+    )
+    service.tick()
+    assert state.generation == editions[0].id
+    assert set(state.media) == {f"media/{editions[0].id}.png", f"media/{editions[0].id}.wav"}
+
+    # Build the pending edition: available must be in the future of post-build time.
+    service.tick()
+    assert state.pending is not None
+    assert state.pending["generation"] == editions[1].id
+    assert state.pending["available"] > current
+
+    # Advance past handoff: old edition's media entries are evicted from state.media.
+    current = state.pending["available"] + timedelta(seconds=1)
+    service.state.snapshot(current)
+    assert state.generation == editions[1].id
+    assert set(state.media) == {f"media/{editions[1].id}.png", f"media/{editions[1].id}.wav"}
+
+
+def test_publisher_runs_after_mark_ready_and_retries_without_rebuilding(tmp_path):
+    first = edition("first", "robotics")
+    newer = parse_latest(
+        {
+            "items": [
+                {
+                    "id": "newer",
+                    "pulse": "robotics",
+                    "editionAt": "2026-12-07T11:30:00Z",
+                    "title": "newer",
+                    "synopsis": "Summary",
+                    "url": "https://example.test/newer",
+                }
+            ]
+        }
+    )[0]
+    queue = EditionQueue(tmp_path / "queue.db")
+    queue.observe([first], NOW)
+    state = ChannelState()
+    builds = []
+    publishes = []
+
+    def build(item):
+        builds.append((item.id, queue.states()[item.id]))
+        if item.id == first.id:
+            # Superseded during a slow build: must never be published.
+            queue.observe([newer], NOW + timedelta(minutes=5))
+        return bundle(item.id)
+
+    def publish(built, item):
+        publishes.append(item.id)
+        if len(publishes) == 1:
+            raise RuntimeError("Cloudflare pending slot occupied")
+        return built
+
+    service = AirService(queue, list, build, state, publisher=publish)
+    assert service.prepare_next(NOW) is False
+    assert publishes == []
+
+    # Build `newer`: first publish fails transiently; edition stays `ready` (not re-claimed).
+    try:
+        service.prepare_next(NOW + timedelta(minutes=6))
+    except RuntimeError:
+        pass
+    assert queue.states()[newer.id] == "ready"
+    assert builds == [(first.id, "preparing"), (newer.id, "preparing")]
+
+    service.retry_after = 0
+    assert service.prepare_next(NOW + timedelta(minutes=7)) is True
+    # On retry, `newer` is loaded from its `ready` state rather than re-claimed as `preparing`.
+    assert builds == [(first.id, "preparing"), (newer.id, "preparing"), (newer.id, "ready")]
+    assert publishes == [newer.id, newer.id]
+    assert state.generation == newer.id

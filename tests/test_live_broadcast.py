@@ -10,6 +10,7 @@ from news_channel.live.broadcast import (
     IMAGE_STYLE,
     build_preview_bundle,
     encode_aac,
+    encode_webp,
     generate_images,
     image_seed,
     narrate_beats,
@@ -266,3 +267,60 @@ def test_aac_failure_publishes_the_wav(tmp_path, monkeypatch):
     monkeypatch.setattr(broadcast.subprocess, "run", fail)
     assert encode_aac(source, source.with_suffix(".m4a")) == source
     assert sorted(path.name for path in tmp_path.iterdir()) == [source.name]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
+def test_webp_copy_is_smaller_than_png(tmp_path):
+    source = tmp_path / "beat.png"
+    subprocess.run(
+        [
+            shutil.which("ffmpeg"),
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=256x256:duration=1:rate=1",
+            "-frames:v",
+            "1",
+            str(source),
+        ],
+        check=True,
+    )
+    encoded = encode_webp(source, source.with_suffix(".webp"))
+    assert encoded == source.with_suffix(".webp")
+    data = encoded.read_bytes()
+    assert data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    assert encoded.stat().st_size < source.stat().st_size
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_webp_failure_publishes_the_png(tmp_path, monkeypatch):
+    from news_channel.live import broadcast
+
+    source = tmp_path / "beat.png"
+    source.write_bytes(b"png")
+    monkeypatch.setattr(broadcast.shutil, "which", lambda name: None)
+    assert encode_webp(source, source.with_suffix(".webp")) == source
+
+    def fail(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, "ffmpeg")
+
+    monkeypatch.setattr(broadcast.shutil, "which", lambda name: "/bin/ffmpeg")
+    monkeypatch.setattr(broadcast.subprocess, "run", fail)
+    assert encode_webp(source, source.with_suffix(".webp")) == source
+    assert sorted(path.name for path in tmp_path.iterdir()) == [source.name]
+
+
+def test_fallback_still_is_copied_so_load_bundle_succeeds_after_restart(tmp_path):
+    from news_channel.live.preview import load_bundle
+
+    media = StartableMedia(fail_plate=[1])
+    run_producer(tmp_path, text_worker(), media)
+    reloaded = load_bundle(tmp_path)
+    assert reloaded["media"]
+    for local_path in reloaded["media"].values():
+        assert Path(local_path).is_file(), f"missing reloaded media: {local_path}"
+    assert (tmp_path / "technology.jpg").is_file()

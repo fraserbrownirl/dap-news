@@ -90,11 +90,14 @@ class Edition:
 
 
 def room_mapping(config: dict | None = None) -> dict[str, str]:
-    mapping = dict(DEFAULT_ROOMS)
-    for room in (config or {}).get("rooms") or []:
-        for pulse in room.get("pulses") or []:
-            mapping[str(pulse)] = str(room["id"])
-    return mapping
+    rooms = (config or {}).get("rooms")
+    if rooms:
+        return {
+            str(pulse): str(room["id"])
+            for room in rooms
+            for pulse in room.get("pulses") or []
+        }
+    return dict(DEFAULT_ROOMS)
 
 
 def make_edition(

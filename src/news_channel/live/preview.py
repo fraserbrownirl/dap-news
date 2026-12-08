@@ -31,6 +31,7 @@ _CONTENT_TYPES = {
     ".wav": "audio/wav",
     ".m4a": "audio/mp4",
     ".png": "image/png",
+    ".webp": "image/webp",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
 }
@@ -98,7 +99,13 @@ def load_bundle(directory: str | Path) -> dict:
         for beat in item["beats"]:
             for key in ("audio", "image"):
                 url = beat[key]
-                media[url] = str(root / Path(url).name)
+                name = Path(url).name
+                candidate = root / name
+                if not candidate.is_file() and key == "image":
+                    room_still = Path("assets/rooms") / name
+                    if room_still.is_file():
+                        candidate = room_still
+                media[url] = str(candidate)
     return {
         "timeline": timeline,
         "channels": channel["channels"] if channel else None,

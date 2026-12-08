@@ -16,6 +16,8 @@ SPEECH_SAMPLE_RATE = 24000
 # FLUX.2 [klein] 4B is step-distilled; its model card samples in 4 steps.
 IMAGE_STEPS = 4
 IMAGE_SIZE = 768
+# Viewers download WebP: ~10x smaller than raw 768x768 PNGs with sharp editorial detail.
+IMAGE_QUALITY = 82
 # Viewers download AAC: about a tenth of the WAV's size with no audible loss for speech.
 AAC_BITRATE = "64k"
 # The model renders readable lettering poorly, so ask for a wordless scene.
@@ -85,6 +87,32 @@ def encode_aac(wav: Path, output: Path) -> Path:
         partial.unlink(missing_ok=True)
         log.warning("AAC encoding failed for %s; publishing WAV: %s", wav, err)
         return wav
+    return output
+
+
+def encode_webp(image: Path, output: Path) -> Path:
+    """Write a WebP copy of a beat PNG and return the file viewers should get.
+
+    If ffmpeg or libwebp is missing or encoding fails, the original PNG is
+    returned and published unchanged.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        log.warning("ffmpeg not found; publishing PNG image")
+        return image
+    partial = output.with_name(output.name + ".part")
+    command = [ffmpeg, "-nostdin", "-loglevel", "error", "-y", "-i", str(image)]
+    command += ["-frames:v", "1", "-c:v", "libwebp", "-quality", str(IMAGE_QUALITY)]
+    command += ["-f", "webp", str(partial)]
+    try:
+        subprocess.run(command, check=True, capture_output=True, timeout=120)
+        if not partial.is_file() or partial.stat().st_size == 0:
+            raise MediaError("ffmpeg wrote an empty WebP file")
+        partial.replace(output)
+    except (OSError, subprocess.SubprocessError, MediaError) as err:
+        partial.unlink(missing_ok=True)
+        log.warning("WebP encoding failed for %s; publishing PNG: %s", image, err)
+        return image
     return output
 
 
@@ -173,9 +201,17 @@ def generate_images(
     images: list[Path] = []
     for beat in document.beats:
         prompt = image_prompt(beat.visual_brief)
-        output = assets_dir / f"{beat.id}-{content_key(prompt, IMAGE_STEPS, IMAGE_SIZE)}.png"
+        key = content_key(prompt, IMAGE_STEPS, IMAGE_SIZE)
+        output = assets_dir / f"{beat.id}-{key}.png"
+        webp_output = assets_dir / f"{beat.id}-{key}.webp"
+        if webp_output.is_file() and webp_output.stat().st_size > 0:
+            images.append(webp_output)
+            continue
         if output.is_file() and output.stat().st_size > 0:
-            images.append(output)
+            encoded = encode_webp(output, webp_output)
+            if encoded != output:
+                output.unlink(missing_ok=True)
+            images.append(encoded)
             continue
         try:
             response = media_worker.request(
@@ -193,7 +229,10 @@ def generate_images(
             path = Path(response["result"]["path"])
             if not path.is_file() or path.stat().st_size == 0:
                 raise MediaError("image worker returned an empty or missing file")
-            images.append(path)
+            encoded = encode_webp(path, webp_output)
+            if encoded != path:
+                path.unlink(missing_ok=True)
+            images.append(encoded)
         except (WorkerError, MediaError):
             images.append(fallback_path)
     return images

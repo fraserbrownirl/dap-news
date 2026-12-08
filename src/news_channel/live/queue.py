@@ -12,9 +12,13 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+DEFAULT_MAX_ATTEMPTS = 3
+
+
 class EditionQueue:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, max_attempts: int = DEFAULT_MAX_ATTEMPTS):
         self.path = Path(path)
+        self.max_attempts = max_attempts
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -31,7 +35,8 @@ class EditionQueue:
                 arrival INTEGER NOT NULL,
                 state TEXT NOT NULL,
                 payload TEXT NOT NULL,
-                artifact_path TEXT
+                artifact_path TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS pulse_turns (
                 pulse TEXT PRIMARY KEY,
@@ -46,6 +51,9 @@ class EditionQueue:
             ON CONFLICT(key) DO NOTHING;
             """
         )
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(editions)").fetchall()}
+        if "attempts" not in columns:
+            self.db.execute("ALTER TABLE editions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         self.db.close()
@@ -64,6 +72,21 @@ class EditionQueue:
             for edition in editions:
                 if self.db.execute("SELECT 1 FROM editions WHERE id=?", (edition.id,)).fetchone():
                     continue
+                if edition.edition_at is not None:
+                    existing_rows = self.db.execute(
+                        """
+                        SELECT edition_at FROM editions
+                        WHERE pulse=? AND state IN ('pending','preparing','ready')
+                        """,
+                        (edition.pulse,),
+                    ).fetchall()
+                    newer_present = any(
+                        (existing_at := parse_time(row["edition_at"])) is not None
+                        and edition.edition_at < existing_at
+                        for row in existing_rows
+                    )
+                    if newer_present:
+                        continue
                 self.db.execute(
                     """
                     UPDATE editions SET state='superseded'
@@ -117,7 +140,14 @@ class EditionQueue:
         try:
             self._expire(moment, freshness_sec)
             row = self.db.execute(
-                "SELECT * FROM editions WHERE state='pending' ORDER BY arrival LIMIT 1"
+                """
+                SELECT e.*, COALESCE(p.last_turn, 0) AS last_turn
+                FROM editions e
+                LEFT JOIN pulse_turns p ON p.pulse = e.pulse
+                WHERE e.state = 'pending'
+                ORDER BY last_turn, e.arrival
+                LIMIT 1
+                """
             ).fetchone()
             if row is None:
                 self.db.execute("COMMIT")
@@ -162,10 +192,37 @@ class EditionQueue:
         )
 
     def retry(self, edition_id: str) -> None:
-        self.db.execute(
-            "UPDATE editions SET state='pending' WHERE id=? AND state='preparing'",
-            (edition_id,),
-        )
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.db.execute(
+                "SELECT attempts FROM editions WHERE id=? AND state='preparing'",
+                (edition_id,),
+            ).fetchone()
+            if row is not None:
+                attempts = int(row["attempts"]) + 1
+                next_state = "failed" if attempts >= self.max_attempts else "pending"
+                self.db.execute(
+                    "UPDATE editions SET state=?, attempts=? WHERE id=? AND state='preparing'",
+                    (next_state, attempts, edition_id),
+                )
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def is_ready(
+        self, edition_id: str, now: datetime | None = None, freshness_sec: int = 7200
+    ) -> bool:
+        moment = now or utcnow()
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._expire(moment, freshness_sec)
+            row = self._ready_row(edition_id)
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+        return row is not None
 
     def _ready_row(self, edition_id: str | None = None):
         params: tuple[str, ...] = ()

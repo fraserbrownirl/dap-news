@@ -149,7 +149,7 @@ flowchart LR
 ```
 
 1. **Text.** Qwen3.5 writes each story as one or two **beats**, each of 1–3 complete sentences. The code splits only at sentence boundaries, gives each beat a stable ID, and keeps the same beats through translation.
-2. **Images follow the beats.** Each beat carries a **visual brief**: one scene in a single image, with no written words. The image model renders lettering as gibberish, so briefs never ask for headlines, captions, labels, signs, maps, charts or split panels. A screen or document in the background is fine. Every language shares the same image for a beat, and a failed image falls back to the newsroom's still photo.
+2. **Images follow the beats.** Each beat carries a **visual brief**: one scene in a single image, with no written words. The image model renders lettering as gibberish, so briefs never ask for headlines, captions, labels, signs, maps, charts or split panels. A screen or document in the background is fine. Generated PNGs are encoded to WebP (`quality 82`, ~10× smaller; falling back to PNG if ffmpeg is missing). Every language shares the same image for a beat, and a failed image falls back to the newsroom's still photo.
 3. **Narration.** Every beat is spoken in each language. The real length of each clip, measured from its decoded samples with no padding, sets when that beat's text and image appear. Spanish usually runs longer than English, so each language has its own timeline.
 4. **Assembly.** The beat clips are joined into one file per language and encoded to AAC (`channel-<lang>-narration.m4a`, 64 kbps). The MP4 edit list removes the encoder's start delay, so the AAC is exactly as long as the WAV it came from. If ffmpeg is missing or fails, the WAV is published instead.
 5. **Publish.** Every file is uploaded and checked by size and SHA-256. Only then is the descriptor submitted, so viewers never see a half-published edition.
@@ -159,7 +159,7 @@ flowchart LR
 - Files are named after a digest of the content that produced them, and each story's text is checkpointed. An interrupted edition therefore resumes without redoing finished work.
 - Files are written atomically, so a partial file never looks finished.
 - A failed edition leaves the current one on air.
-- After each handoff, local edition folders that have aired, expired or been superseded, and are more than 3 days old, are deleted (`KEEP_LOCAL_DAYS` in `air.py`). Published media stays in R2.
+- After each handoff, local edition folders that have aired, expired, failed or been superseded, and are more than 3 days old, are deleted (`KEEP_LOCAL_DAYS` in `air.py`). Published media stays in R2.
 
 ### How long it takes
 

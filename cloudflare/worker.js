@@ -75,19 +75,34 @@ async function media(request, env, key) {
   if (!['GET', 'HEAD'].includes(request.method)) {
     return json({ error: 'method not allowed' }, 405);
   }
-  const metadata = await env.MEDIA.head(key);
-  if (!metadata) return json({ error: 'not found' }, 404);
-  const range = byteRange(request.headers.get('Range'), metadata.size);
-  if (range?.invalid) {
-    return new Response(null, {
-      status: 416,
-      headers: { ...CORS, 'Content-Range': `bytes */${metadata.size}` },
-    });
+  if (!key.startsWith('editions/') && !key.startsWith('keep/')) {
+    return json({ error: 'not found' }, 404);
   }
-  const object = request.method === 'HEAD' ? null : await env.MEDIA.get(key, {
-    ...(range ? { range: { offset: range.start, length: range.end - range.start + 1 } } : {}),
-  });
-  if (request.method === 'GET' && !object) return json({ error: 'not found' }, 404);
+  const rangeHeader = request.headers.get('Range');
+  let metadata;
+  let range = null;
+  let object = null;
+  if (request.method === 'HEAD' || rangeHeader) {
+    metadata = await env.MEDIA.head(key);
+    if (!metadata) return json({ error: 'not found' }, 404);
+    range = byteRange(rangeHeader, metadata.size);
+    if (range?.invalid) {
+      return new Response(null, {
+        status: 416,
+        headers: { ...CORS, 'Content-Range': `bytes */${metadata.size}` },
+      });
+    }
+    if (request.method === 'GET') {
+      object = await env.MEDIA.get(key, {
+        ...(range ? { range: { offset: range.start, length: range.end - range.start + 1 } } : {}),
+      });
+      if (!object) return json({ error: 'not found' }, 404);
+    }
+  } else {
+    object = await env.MEDIA.get(key);
+    if (!object) return json({ error: 'not found' }, 404);
+    metadata = object;
+  }
   const source = object || metadata;
   const headers = new Headers(CORS);
   source.writeHttpMetadata(headers);
@@ -100,8 +115,19 @@ async function media(request, env, key) {
 }
 
 function publicationError(body) {
+  if (!body || typeof body !== 'object') return 'invalid request body';
   if (!/^[a-zA-Z0-9-]{1,80}$/.test(body.generation || '')) return 'invalid generation';
   if (!body.channels?.en?.duration) return 'generation and channels.en.duration are required';
+  const prefix = `/media/editions/${body.generation}/`;
+  for (const field of ['sourceNotes', 'sourceSnapshot', 'editionDocument']) {
+    if (!body[field]) continue;
+    try {
+      const url = new URL(body[field]);
+      if (!url.pathname.startsWith(prefix)) return `${field} is outside the generation prefix`;
+    } catch {
+      return `${field} must be an absolute URL`;
+    }
+  }
   for (const [language, timeline] of Object.entries(body.channels)) {
     if (!(timeline.duration > 0) || !Array.isArray(timeline.beats) || !timeline.beats.length) {
       return `${language} needs a positive duration and beats`;
@@ -110,7 +136,7 @@ function publicationError(body) {
       for (const field of ['audio', 'image']) {
         try {
           const url = new URL(beat[field]);
-          if (!url.pathname.startsWith(`/media/editions/${body.generation}/`)) {
+          if (!url.pathname.startsWith(prefix)) {
             return `${field} is outside the generation prefix`;
           }
         } catch {
@@ -120,6 +146,14 @@ function publicationError(body) {
     }
   }
   return null;
+}
+
+function isEarlierTimestamp(candidate, existing) {
+  if (!candidate || !existing) return false;
+  const candidateMs = Date.parse(candidate);
+  const existingMs = Date.parse(existing);
+  if (Number.isFinite(candidateMs) && Number.isFinite(existingMs)) return candidateMs < existingMs;
+  return candidate < existing;
 }
 
 function publicationIdentity(body) {
@@ -258,7 +292,12 @@ export class ChannelCoordinator {
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === '/publish' && request.method === 'POST') {
-      const body = await request.json();
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: 'invalid JSON' }, 400);
+      }
       const invalid = publicationError(body);
       if (invalid) return json({ error: invalid }, 400);
       const identity = publicationIdentity(body);
@@ -281,10 +320,15 @@ export class ChannelCoordinator {
           await this.writeJSON(`descriptors/${body.generation}.json`, body);
           return json({ ok: true, generation: body.generation, idempotent: true });
         }
-        if (existing.pulse === body.pulse && existing.editionAt && body.editionAt &&
-            body.editionAt < existing.editionAt) {
+        if (existing.pulse === body.pulse && isEarlierTimestamp(body.editionAt, existing.editionAt)) {
           return json({ error: 'stale edition' }, 409);
         }
+      }
+      if (pending) {
+        return json(
+          { error: 'pending edition already scheduled', pending: pending.generation },
+          409,
+        );
       }
       const edition = editionFrom(body);
       await this.ensureEmergency(edition);
@@ -367,7 +411,12 @@ export class ChannelCoordinator {
       languages: Object.keys(current.channels),
       // The edition scheduled to follow this one, if one is ready; `in` is seconds until it airs.
       next: pending
-        ? { room: pending.room, pulse: pending.pulse, in: Math.max(0, (pending.available - now) / 1000) }
+        ? {
+          generation: pending.generation,
+          room: pending.room,
+          pulse: pending.pulse,
+          in: Math.max(0, (pending.available - now) / 1000),
+        }
         : null,
     };
     if (!statusOnly) response.channels = current.channels;

@@ -69,7 +69,15 @@ class QvacMediaWorker:
             bufsize=1,
             env=env,
         )
-        self._reader = threading.Thread(target=self._read_loop, args=(self._proc,), daemon=True)
+        # Each child gets its own waiter tables: a killed child's closing EOF
+        # must never wipe or wake a request sent to its replacement.
+        responses: dict[str, threading.Event] = {}
+        lines: dict[str, str] = {}
+        self._responses = responses
+        self._lines = lines
+        self._reader = threading.Thread(
+            target=self._read_loop, args=(self._proc, responses, lines), daemon=True
+        )
         self._reader.start()
 
     def close(self) -> None:
@@ -107,46 +115,45 @@ class QvacMediaWorker:
             request_id = f"media-{self._next_id}"
             message = {"id": request_id, **payload}
             event = threading.Event()
-            self._responses[request_id] = event
-            self._lines[request_id] = ""
+            responses = self._responses
+            lines = self._lines
+            responses[request_id] = event
+            lines[request_id] = ""
             proc = self._proc
             assert proc is not None and proc.stdin is not None
             try:
                 proc.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
                 proc.stdin.flush()
             except (OSError, ValueError) as err:
-                self._forget(request_id, event)
+                self._forget(request_id, responses, lines)
                 self._kill(proc)
                 raise WorkerError(f"failed to write request: {err}") from err
 
         deadline = timeout if timeout is not None else self._timeout
         if not event.wait(timeout=deadline):
-            self._forget(request_id, event)
+            self._forget(request_id, responses, lines)
             self._kill(proc)
             raise WorkerError(f"media worker timed out after {deadline:.0f}s")
 
-        line = self._lines.pop(request_id, "")
+        with self._lock:
+            line = lines.pop(request_id, "")
+            responses.pop(request_id, None)
         if not line:
-            self._forget(request_id, event)
             self._kill(proc)
             raise WorkerError("media worker closed stdout before responding")
         try:
             response = json.loads(line)
         except json.JSONDecodeError as err:
-            self._forget(request_id, event)
             self._kill(proc)
             raise WorkerError(f"media worker sent malformed response: {line[:200]!r}") from err
         if not isinstance(response, dict):
-            self._forget(request_id, event)
             self._kill(proc)
             raise WorkerError("media worker response is not a JSON object")
         if response.get("id") != request_id:
-            self._forget(request_id, event)
             self._kill(proc)
             raise WorkerError(
                 f"response-ID mismatch: sent {request_id!r}, got {response.get('id')!r}"
             )
-        self._forget(request_id, event)
         if not response.get("ok"):
             raise WorkerError(str(response.get("error") or "media worker reported failure"))
         result = response.get("result")
@@ -157,14 +164,24 @@ class QvacMediaWorker:
             raise WorkerError("media worker response missing result.path")
         return response
 
-    def _forget(self, request_id: str, event: threading.Event) -> None:
+    def _forget(
+        self,
+        request_id: str,
+        responses: dict[str, threading.Event],
+        lines: dict[str, str],
+    ) -> None:
         with self._lock:
-            self._responses.pop(request_id, None)
-            self._lines.pop(request_id, None)
+            responses.pop(request_id, None)
+            lines.pop(request_id, None)
 
     # -- internals ---------------------------------------------------------
 
-    def _read_loop(self, proc: subprocess.Popen) -> None:
+    def _read_loop(
+        self,
+        proc: subprocess.Popen,
+        responses: dict[str, threading.Event],
+        lines: dict[str, str],
+    ) -> None:
         """Deliver correlated responses; ignore non-JSON noise (native
         progress bars) and whitespace-only lines from the runtime."""
         try:
@@ -182,16 +199,16 @@ class QvacMediaWorker:
                 if not isinstance(request_id, str):
                     continue
                 with self._lock:
-                    if request_id in self._responses:
-                        self._lines[request_id] = text
-                        self._responses[request_id].set()
+                    if request_id in responses:
+                        lines[request_id] = text
+                        responses[request_id].set()
         except (OSError, ValueError):
             pass
         finally:
-            # Worker stdout closed: wake every waiter so none hangs.
+            # Worker stdout closed: wake every waiter on this child so none hangs.
             with self._lock:
-                for request_id, event in list(self._responses.items()):
-                    self._lines[request_id] = ""
+                for request_id, event in list(responses.items()):
+                    lines[request_id] = ""
                     event.set()
 
     @staticmethod

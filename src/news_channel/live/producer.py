@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import time
 from pathlib import Path
 
@@ -124,6 +125,24 @@ def produce_stories(
         1 for paths in images for path in paths if path.parent != assets_dir
     )
 
+    # Copy any room still fallback into assets_dir so the edition directory is
+    # self-contained if load_bundle() reloads it after a restart.
+    localized_images: list[list[Path]] = []
+    for story_images in images:
+        resolved: list[Path] = []
+        for path in story_images:
+            if path.parent != assets_dir:
+                local_copy = assets_dir / path.name
+                if not local_copy.is_file():
+                    partial = local_copy.with_name(local_copy.name + ".part")
+                    shutil.copyfile(path, partial)
+                    partial.replace(local_copy)
+                resolved.append(local_copy)
+            else:
+                resolved.append(path)
+        localized_images.append(resolved)
+    images = localized_images
+
     channel_bundles = {}
     for language in languages:
         narration_path = assets_dir / f"channel-{language}-narration.wav"
@@ -149,10 +168,7 @@ def produce_stories(
     for channel in channel_bundles.values():
         bundle["media"].update(channel["media"])
     bundle["artifact_path"] = str(assets_dir)
-    (assets_dir / "timeline.json").write_text(
-        json.dumps(bundle["timeline"], ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    _write_json(assets_dir / "timeline.json", bundle["timeline"])
     _write_json(assets_dir / "channel.json", {"default": "en", "channels": bundle["channels"]})
     lap("assemble_seconds")
     timings["total_seconds"] = round(time.monotonic() - started, 1)
