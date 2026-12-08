@@ -235,6 +235,8 @@ curl --fail --silent https://dap.news/health
 
 The producer uploads immutable media and provenance documents, verifies cache-busted public HEAD responses and byte sizes, then submits one authenticated descriptor. The Worker stores descriptors under `descriptors/`, recovery state under `recovery/`, and a verified emergency copy under `keep/`. On coordinator reconstruction, R2 restores current/pending state or falls back to the emergency replay.
 
+Durable Object code updates are deferred by default, so a new outer Worker and an active coordinator can briefly run different compatible versions. For a one-off correctness deployment that cannot wait, the verified rollout used `npx wrangler deploy --env production --durable-objects-code-update-mode immediate`; this resets the active object but preserves its storage. Do not use immediate mode as a routine substitute for backward-compatible deployments.
+
 ## Player changes
 
 Edit `cloudflare/assets/index.html` and `player.js`, then synchronize the loopback copies:

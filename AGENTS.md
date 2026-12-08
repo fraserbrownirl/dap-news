@@ -38,7 +38,7 @@ The current browser player uses real HTML text, cached images, and range-capable
 
 Poll lightweight status, not the full multilingual descriptor. Fetch the full descriptor only when the generation changes or media needs recovery. Keep the deployed player in `cloudflare/assets/` identical to the loopback player in `src/news_channel/live/player/`; the synchronization command and tests are in README.
 
-Publish immutable bytes before descriptors. Verify public media with a cache-busted HEAD and expected byte size, include SHA-256 hashes, and submit complete authenticated generations only. Reused generation IDs must be idempotent for identical content and rejected for different content. Failed preparation or publication preserves the current public generation.
+Publish immutable bytes before descriptors. Verify public media with a cache-busted HEAD and expected byte size, include SHA-256 hashes, and submit complete authenticated generations only. Reused generation IDs must be idempotent for identical content and rejected for different content. Failed preparation or publication preserves the current public generation. Keep outer Worker and Durable Object versions compatible during deferred updates; use the documented one-off immediate mode only when a correctness update cannot wait.
 
 R2 lifecycle owns ordinary edition expiry. `keep/`, `recovery/`, and `descriptors/` are intentionally permanent. Keep a verified emergency replay under `keep/`; coordinator reconstruction uses committed R2 state or that emergency replay. Ordinary application paths issue no R2 deletes. Preview, legacy video, and distribution failures remain isolated from live playout.
 
