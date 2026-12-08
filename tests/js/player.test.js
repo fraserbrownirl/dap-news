@@ -1,0 +1,211 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+
+import { JSDOM } from 'jsdom';
+
+const html = readFileSync(new URL('../../cloudflare/assets/index.html', import.meta.url), 'utf8');
+const player = readFileSync(new URL('../../cloudflare/assets/player.js', import.meta.url), 'utf8');
+
+function channel(generation = 'generation-1') {
+  const storyEn = {
+    story_id: 'story-1', headline: 'English headline', caption: 'Caption', room: 'technology',
+    url: 'https://x.com/source/status/1', start: 0, end: 20,
+  };
+  const storyEs = { ...storyEn, headline: 'Titular español' };
+  return {
+    status: 'live',
+    generation,
+    position: 5,
+    replay: true,
+    default: 'en',
+    editionAt: '2026-12-07T12:00:00Z',
+    channels: {
+      en: {
+        duration: 20,
+        stories: [storyEn],
+        beats: [
+          { id: 'story-1-b0', start: 0, end: 10, text: 'First point', audio: 'https://media.test/en.wav', image: 'https://media.test/first.png', story: storyEn },
+          { id: 'story-1-b1', start: 10, end: 20, text: 'Second point', audio: 'https://media.test/en.wav', image: 'https://media.test/second.png', story: storyEn },
+        ],
+      },
+      es: {
+        duration: 30,
+        stories: [storyEs],
+        beats: [
+          { id: 'story-1-b0', start: 0, end: 20, text: 'Primer punto', audio: 'https://media.test/es.wav', image: 'https://media.test/first.png', story: storyEs },
+          { id: 'story-1-b1', start: 20, end: 30, text: 'Segundo punto', audio: 'https://media.test/es.wav', image: 'https://media.test/second.png', story: storyEs },
+        ],
+      },
+    },
+  };
+}
+
+async function settle() {
+  for (let index = 0; index < 12; index += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+async function boot() {
+  const dom = new JSDOM(html, { url: 'https://channel.test/', runScripts: 'outside-only' });
+  const { window } = dom;
+  let data = channel();
+  let failNextFetch = false;
+  const requests = [];
+  const timers = [];
+  const mediaFailures = new Set();
+  window.requestAnimationFrame = () => 0;
+  window.matchMedia = () => ({ matches: false });
+  window.Image = class { set src(value) { this.value = value; } };
+  window.setTimeout = (callback, delay) => {
+    const timer = { callback, delay };
+    timers.push(timer);
+    return timer;
+  };
+  window.clearTimeout = () => {};
+  window.fetch = async (url) => {
+    requests.push(url);
+    if (failNextFetch) {
+      failNextFetch = false;
+      throw new Error('offline');
+    }
+    const status = String(url).includes('view=status');
+    const payload = status
+      ? { ...data, channels: undefined, languages: Object.keys(data.channels) }
+      : data;
+    return new Response(JSON.stringify(payload), { status: 200 });
+  };
+  window.HTMLMediaElement.prototype.load = function load() {
+    const source = this.currentSrc || this.src;
+    if (!source) return;
+    queueMicrotask(() => {
+      if (mediaFailures.has(source)) {
+        this.dispatchEvent(new window.Event('error'));
+        return;
+      }
+      Object.defineProperty(this, 'duration', { configurable: true, value: source.includes('/es.wav') ? 30 : 20 });
+      this.dispatchEvent(new window.Event('loadedmetadata'));
+    });
+  };
+  window.HTMLMediaElement.prototype.play = function play() {
+    Object.defineProperty(this, 'paused', { configurable: true, writable: true, value: false });
+    this.dispatchEvent(new window.Event('play'));
+    return Promise.resolve();
+  };
+  window.HTMLMediaElement.prototype.pause = function pause() {
+    Object.defineProperty(this, 'paused', { configurable: true, writable: true, value: true });
+    this.dispatchEvent(new window.Event('pause'));
+  };
+  window.eval(player);
+  await settle();
+  return {
+    window,
+    data: () => data,
+    setData: (value) => { data = value; },
+    requests,
+    timers,
+    mediaFailures,
+    fetchFailure: () => { failNextFetch = true; },
+  };
+}
+
+test('entry shows replay provenance and polls lightweight status', async () => {
+  const app = await boot();
+  const { document } = app.window;
+  assert.equal(document.getElementById('langLabel').textContent, 'English');
+  assert.equal(document.getElementById('headline').textContent, 'English headline');
+  assert.equal(document.getElementById('audio').paused, false);
+  assert.match(document.getElementById('airState').textContent, /^Replay · /);
+  assert.deepEqual(app.requests, ['/api/channel']);
+
+  await app.timers.at(-1).callback();
+  await settle();
+  assert.deepEqual(app.requests, ['/api/channel', '/api/channel?view=status']);
+  assert.equal(document.getElementById('error').hidden, true);
+});
+
+test('language switching preserves beat fraction and shared image', async () => {
+  const app = await boot();
+  const { document } = app.window;
+  const audio = document.getElementById('audio');
+  audio.currentTime = 5;
+  const image = document.getElementById('plate').src;
+  document.querySelector('#langMenu [data-value="es"]').click();
+  await settle();
+
+  assert.equal(document.getElementById('langLabel').textContent, 'Español');
+  assert.equal(document.getElementById('headline').textContent, 'Titular español');
+  assert.equal(audio.src, 'https://media.test/es.wav');
+  assert.equal(audio.currentTime, 10);
+  assert.equal(audio.paused, false);
+  assert.equal(document.getElementById('plate').src, image);
+});
+
+test('failed target language restores the preceding narration and announces the error', async () => {
+  const app = await boot();
+  const { document } = app.window;
+  const audio = document.getElementById('audio');
+  audio.currentTime = 5;
+  app.mediaFailures.add('https://media.test/es.wav');
+  document.querySelector('#langMenu [data-value="es"]').click();
+  await settle();
+
+  assert.equal(document.getElementById('langLabel').textContent, 'English');
+  assert.equal(audio.src, 'https://media.test/en.wav');
+  assert.equal(audio.currentTime, 5);
+  assert.equal(audio.paused, false);
+  assert.match(document.getElementById('error').textContent, /Could not load Español/);
+  assert.equal(document.querySelector('#lang-en').getAttribute('aria-selected'), 'true');
+});
+
+test('a generation change fetches its descriptor once', async () => {
+  const app = await boot();
+  const next = channel('generation-2');
+  next.channels.en.stories[0].headline = 'New generation';
+  next.channels.en.beats.forEach((beat) => { beat.story = next.channels.en.stories[0]; });
+  app.setData(next);
+  await app.timers.at(-1).callback();
+  await settle();
+
+  assert.deepEqual(app.requests, ['/api/channel', '/api/channel?view=status', '/api/channel']);
+  assert.equal(app.window.document.getElementById('headline').textContent, 'New generation');
+});
+
+test('pause is deliberate and resume rejoins the current live position', async () => {
+  const app = await boot();
+  const { document } = app.window;
+  const audio = document.getElementById('audio');
+  document.getElementById('play').click();
+  assert.equal(audio.paused, true);
+  const current = app.data();
+  current.position = 15;
+  app.setData(current);
+  document.getElementById('play').click();
+  await settle();
+
+  assert.equal(audio.paused, false);
+  assert.equal(audio.currentTime, 15);
+});
+
+test('temporary status failure announces reconnection with bounded backoff', async () => {
+  const app = await boot();
+  app.fetchFailure();
+  await app.timers.at(-1).callback();
+  await settle();
+
+  assert.match(app.window.document.getElementById('error').textContent, /Reconnecting/);
+  assert.equal(app.timers.at(-1).delay, 4000);
+  await app.timers.at(-1).callback();
+  await settle();
+  assert.equal(app.window.document.getElementById('error').hidden, true);
+  assert.equal(app.timers.at(-1).delay, 2000);
+});
+
+
+test('deployed and loopback player files remain synchronized', () => {
+  const root = new URL('../../', import.meta.url);
+  for (const name of ['index.html', 'player.js']) {
+    const deployed = readFileSync(new URL(`cloudflare/assets/${name}`, root), 'utf8');
+    const local = readFileSync(new URL(`src/news_channel/live/player/${name}`, root), 'utf8');
+    assert.equal(local, deployed);
+  }
+});

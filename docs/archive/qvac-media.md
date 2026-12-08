@@ -1,4 +1,6 @@
-# QVAC on-air media — review note
+# Historical QVAC media design note
+
+> Archived on 2026-12-07. This note predates the browser-composed QVAC MVP. Its Qwen4, legacy-video, and fallback proposals are not current production instructions. Use the root `AGENTS.md`, `README.md`, and the status preface in `PRD.md`.
 
 How Alice’s News turns a ready News Pulse edition into **voice**, **many languages**, and **graphics**, using the QVAC SDK on the machine that already prepares the bulletin.
 

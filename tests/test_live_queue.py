@@ -29,6 +29,7 @@ def test_duplicate_poll_and_newer_superseding(tmp_path):
     second = edition("b", moment="2026-12-07T09:30:00Z")
     assert queue.observe([first], NOW) == [first.id]
     assert queue.observe([first], NOW) == []
+    assert queue.edition(first.id).raw["snapshot"]["items"][0]["id"] == "a"
     queue.observe([second], NOW)
     assert queue.states()[first.id] == "superseded"
     assert queue.states()[second.id] == "pending"

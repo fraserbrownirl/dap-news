@@ -1,4 +1,6 @@
-# Alice’s News — standalone Qwen greenfield assignment
+# Historical assignment — standalone Qwen greenfield slice
+
+> Archived on 2026-12-07. This is a record of an earlier assignment, not current agent instructions. Qwen4 is excluded from the production profile and the channel now deploys to Cloudflare. Start with `AGENTS.md` and `README.md` in the repository root.
 
 Build this assignment in the **current project directory**. It is considered empty when it contains no application code; an `opencode.json` containing only the QVAC provider configuration is expected and should remain. Do not change workspaces, create a different project directory, modify another checkout, provision a remote server, configure cloud services, or deploy anything.
 

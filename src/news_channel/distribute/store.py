@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from news_channel.distribute.records import Clip, Hold, Post
@@ -11,7 +11,7 @@ def _parse_dt(value: str) -> datetime:
     text = value.replace("Z", "+00:00")
     parsed = datetime.fromisoformat(text)
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     return parsed
 
 
@@ -32,7 +32,7 @@ class ClipQueue:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "clips": [clip.to_json() for clip in self.clips.values()],
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(UTC).isoformat(),
         }
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -93,7 +93,7 @@ class Ledger:
         payload = {
             "posts": [post.to_json() for post in self.posts],
             "holds": [hold.to_json() for hold in self.holds],
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(UTC).isoformat(),
         }
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")

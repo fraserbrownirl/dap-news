@@ -1,0 +1,12 @@
+{
+  "rules": [
+    {
+      "id": "expire-ordinary-editions-after-30-days",
+      "enabled": true,
+      "conditions": { "prefix": "editions/" },
+      "deleteObjectsTransition": {
+        "condition": { "maxAge": 2592000, "type": "Age" }
+      }
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 [project]
 name = "alices-news-channel"
 version = "0.1.0"
-description = "Hourly multilingual AI news bulletin pipeline and HLS air chain"
+description = "Local-QVAC continuous multilingual news channel with Cloudflare playout"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -11,6 +12,9 @@ from pathlib import Path
 import httpx
 
 from .types import Story
+
+log = logging.getLogger(__name__)
+
 
 DEFAULT_ROOMS = {
     "top-20": "desk",
@@ -81,6 +85,7 @@ class Edition:
                 }
                 for item in self.items
             ],
+            "raw": self.raw,
         }
 
 
@@ -202,6 +207,31 @@ def save_edition(edition: Edition, path: str | Path) -> None:
     Path(path).write_text(json.dumps(edition.to_dict(), indent=2), encoding="utf-8")
 
 
+def write_source_documents(edition: Edition, directory: str | Path) -> None:
+    root = Path(directory)
+    root.mkdir(parents=True, exist_ok=True)
+    index = edition.raw.get("index") or {}
+    notes = {
+        "pulse": edition.pulse,
+        "editionAt": edition.edition_at.isoformat() if edition.edition_at else None,
+        "retrievedAt": edition.raw.get("retrievedAt"),
+        "license": index.get("license"),
+        "source": index.get("siteUrl"),
+    }
+    (root / "edition.json").write_text(
+        json.dumps(edition.to_dict(), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (root / "source.json").write_text(
+        json.dumps(edition.raw, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (root / "source-notes.json").write_text(
+        json.dumps(notes, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
 def load_edition(path: str | Path) -> Edition:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     rooms = room_mapping()
@@ -211,7 +241,7 @@ def load_edition(path: str | Path) -> Edition:
         parse_time(data.get("editionAt")),
         data["items"],
         rooms,
-        raw=data,
+        raw=data.get("raw") or data,
     )
     if data.get("id") and edition and data["id"] != edition.id:
         raise ValueError("saved edition identity does not match its ordered content")
@@ -225,18 +255,41 @@ def fetch_editions(config: dict) -> list[Edition]:
     base = pulse["base_url"].rstrip("/")
     timeout = float(pulse.get("request_timeout_sec") or 30)
     with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-        latest_response = client.get(base + "/api/v1/latest.json")
-        latest_response.raise_for_status()
-        catalog_response = client.get(base + "/api/v1/pulses.json")
-        catalog = catalog_response.json() if catalog_response.status_code == 200 else {}
-        editions = parse_latest(latest_response.json(), catalog, config)
+        index_response = client.get(base + str(pulse.get("index_path") or "/api/v1/index.json"))
+        index_response.raise_for_status()
+        index = index_response.json()
+        if not isinstance(index.get("license"), str) or not index["license"].strip():
+            raise ValueError("News Pulse index is missing its exact license wording")
+        retrieved_at = datetime.now(UTC).isoformat()
+        try:
+            latest_response = client.get(base + "/api/v1/latest.json")
+            latest_response.raise_for_status()
+            try:
+                catalog_response = client.get(base + "/api/v1/pulses.json")
+                catalog = catalog_response.json() if catalog_response.status_code == 200 else {}
+            except (httpx.HTTPError, ValueError, TypeError) as error:
+                log.warning("News Pulse catalog unavailable; using edition timestamps: %s", error)
+                catalog = {}
+            editions = parse_latest(latest_response.json(), catalog, config)
+        except (httpx.HTTPError, ValueError, TypeError) as error:
+            log.warning("News Pulse latest JSON unavailable; using topic RSS: %s", error)
+            editions = []
         found = {edition.pulse for edition in editions}
         for slug in room_mapping(config):
             if slug in found:
                 continue
-            response = client.get(base + f"/feeds/{slug}.xml")
-            if response.status_code == 200:
-                edition = parse_topic_rss(response.text, slug, config)
-                if edition:
-                    editions.append(edition)
-        return editions
+            try:
+                response = client.get(base + f"/feeds/{slug}.xml")
+                if response.status_code == 200:
+                    edition = parse_topic_rss(response.text, slug, config)
+                    if edition:
+                        editions.append(edition)
+            except (httpx.HTTPError, ValueError, TypeError, ET.ParseError) as error:
+                log.warning("News Pulse RSS fallback failed for %s: %s", slug, error)
+        return [
+            replace(
+                edition,
+                raw={**edition.raw, "index": index, "retrievedAt": retrieved_at},
+            )
+            for edition in editions
+        ]

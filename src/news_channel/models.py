@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 
@@ -43,7 +43,9 @@ class BulletinScript:
     intro: str
     outro: str
     segments: list[ScriptSegment]
-    generated_at: datetime = field(default_factory=datetime.utcnow)
+    generated_at: datetime = field(
+        default_factory=lambda: datetime.now(UTC).replace(tzinfo=None)
+    )
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -71,10 +73,9 @@ class BulletinScript:
     def from_json(cls, data: dict[str, Any]) -> BulletinScript:
         gen = data.get("generated_at")
         if not gen:
-            generated_at = datetime.utcnow()
+            generated_at = datetime.now(UTC).replace(tzinfo=None)
         else:
-            if gen.endswith("Z"):
-                gen = gen[:-1]
+            gen = gen.removesuffix("Z")
             generated_at = datetime.fromisoformat(gen)
         return cls(
             language=data["language"],

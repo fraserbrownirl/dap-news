@@ -1,88 +1,53 @@
-# Alice's News — Hourly AI News Channel
+# DAP.news — local-QVAC continuous news channel
 
-24/7 multilingual news bulletins from [News Pulse](https://news-pulse-docs-4g7j.pages.grok.bot/): ingest → script → translate → CPU TTS → FFmpeg visuals → HLS air.
+DAP.news is a browser-composed news channel produced on one private Mac with local QVAC models. Complete News Pulse topic editions become English, Spanish, and French narration, synchronized rolling HTML text, and shared editorial images. Cloudflare serves the finished assets; viewers never contact the producer.
 
-## Data source
+**Production:** https://dap.news
 
-The docs page is [news-pulse-docs-4g7j.pages.grok.bot](https://news-pulse-docs-4g7j.pages.grok.bot/). Its feed links go to the live API at `https://presto-ferry-g7bz.here.now` (`news_pulse.base_url`).
+**Staging:** https://dap-news-staging.parrot-act.workers.dev
 
-1. `GET /api/v1/index.json` — endpoint index  
-2. `GET /api/v1/latest.json` — newest edition of every pulse  
-3. RSS fallback: `/feeds/all.xml` and `/feeds/{slug}.xml`
+This is the working MVP, not a claim that every target in [PRD.md](PRD.md) is complete. In particular, the current player uses verified WAV narration, not the PRD’s target audio-only HLS. See **Current boundaries** below.
 
-## Setup
+## Start here
+
+- [AGENTS.md](AGENTS.md): binding project conventions and safety rules for coding agents.
+- [PRD.md](PRD.md): target product and acceptance contract, with a current-status preface.
+- `src/news_channel/live/`: ingest, scheduling, QVAC production, publication, and local preview.
+- `cloudflare/worker.js`: public status/media API and Durable Object coordinator.
+- `cloudflare/assets/`: deployed player.
+- `src/news_channel/live/player/`: loopback copy of the same player; keep both copies identical.
+- `docs/archive/`: historical assignments and design notes, not current instructions.
+
+## Prerequisites
+
+- macOS producer with Python 3.11+, Node 22+, npm, and the QVAC runtime/model weights.
+- FFmpeg only for the legacy video pipeline; the current WAV browser path does not encode video.
+- Wrangler and Cloudflare credentials for deployment. The Node dev dependencies pin Wrangler.
+
+Set up from the repository root:
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev,llm]"
-cp .env.example .env   # OPENAI_API_KEY for script/translate
+.venv/bin/pip install -e ".[dev]"
+npm ci
 ```
 
-System tools: **ffmpeg** (required), optional **piper** / **kokoro** CLI for real TTS (defaults to mock sine TTS in dev).
+`OPENAI_API_KEY` and the legacy Kokoro/Piper/MMS packages are not used by the QVAC production path. Mock speech is CI-only.
 
-Anchor idle loop (one-time, GPU-friendly generator can replace this script):
+## Verify
 
 ```bash
-bash scripts/render_anchor_idle.sh assets/anchor/still.png assets/anchor/idle_loop.mp4
+.venv/bin/python -m ruff check .
+.venv/bin/python -m pytest -q
+npm test
+npm run test:syntax
 ```
 
-## Run
+Python tests use fixtures and fake model workers. JavaScript tests use JSDOM and an in-memory R2/Durable Object double. Neither loads model weights. Real-model smoke tests and staging acceptance are separate operator checks, not silent CI substitutions.
 
-```bash
-# One hourly bulletin (promotes to output/current/ on success)
-news-channel run
+## Local saved-edition preview
 
-# Ingest preview only
-news-channel ingest
-
-# One shared audio encode per language, fanned out to every listener
-news-channel stream
-```
-
-Cron (top of hour):
-
-```cron
-5 * * * * cd /path/to/alices-news && ./scripts/run_hourly.sh >> output/logs/hourly.log 2>&1
-```
-
-Run `news-channel stream` under systemd or `tmux`. It reads only `output/current/bulletin.mp4`, encodes each language once, and serves `/stream` (primary) and `/stream/{lang}`. A failed hourly job never replaces that file, so the mount keeps playing the last good bulletin. Put a reverse proxy with response buffering off in front of it (`deploy/Caddyfile`). The picture stays the packaged HLS under `output/current/hls` — cache those files; do not play the video once per viewer from this process.
-
-## Pipeline stages
-
-| Stage | Module | Notes |
-|-------|--------|-------|
-| Ingest | `news_channel.ingest` | JSON first, RSS fallback; cross-topic ranking; seen-ID store |
-| Wheel | `news_channel.rundown` | Desk throws to topic rooms. Top 20 refers to stories a room already told. |
-| Script | `news_channel.script` | Cheap LLM → structured JSON bulletin |
-| Translate | `news_channel.translate` | Natural rewrite per language |
-| TTS | `news_channel.tts` | Kokoro → Piper → MMS → mock |
-| Visuals | `news_channel.visuals` | Swappable protocol; idle anchor + waveform + cards |
-| Encode | `news_channel.encode` | One MP4, multi audio + subtitle tracks |
-| Clips | `news_channel.clips` | 9:16 per story per language |
-| Air | `news_channel.stream` | Atomic promote + one shared audio encode per language |
-
-## Config
-
-All knobs live in **`config.yaml`**: languages, story counts, topics, voices, LLM model, paths.
-
-## Tests
-
-```bash
-pytest
-```
-
-## Local QVAC story preview
-
-The browser-composed channel is separate from the legacy hourly video pipeline. It uses Qwen3.5 9B for writing/localization, Supertonic 3 for English/Spanish/French narration, and FLUX.2 Klein for editorial images. Qwen4 and OpenCode are not required.
-
-Install the pinned Node worker dependency:
-
-```bash
-npm install
-```
-
-Build real English and Spanish beat documents from a saved story:
+Build text and one localization from a saved source story:
 
 ```bash
 .venv/bin/news-channel beats \
@@ -91,38 +56,32 @@ Build real English and Spanish beat documents from a saved story:
   --output-dir output/beats
 ```
 
-Build real narration and one image per beat, then serve the synchronized browser preview on loopback:
-
-```bash
-.venv/bin/news-channel preview \
-  --story tests/fixtures/qvac_story.json \
-  --assets-dir output/preview
-```
-
-The first real run may provision model weights. Use `--no-serve` to produce the bundle without starting the preview server. Replay an existing bundle without regenerating text or media:
-
-```bash
-.venv/bin/news-channel preview \
-  --story tests/fixtures/qvac_story.json \
-  --assets-dir output/preview-beats \
-  --serve-existing
-```
-
-Build a continuous two-story edition with pre-generated images and a rolling transcript:
+Generate real QVAC narration and beat images, then serve on loopback:
 
 ```bash
 .venv/bin/news-channel preview \
   --story tests/fixtures/qvac_story.json \
   --next-story tests/fixtures/qvac_story_2.json \
+  --languages en,es,fr \
+  --assets-dir output/channel
+```
+
+Use `--no-serve` to build without opening a server. Replay an existing bundle without model calls:
+
+```bash
+.venv/bin/news-channel preview \
+  --story tests/fixtures/qvac_story.json \
+  --next-story tests/fixtures/qvac_story_2.json \
+  --languages en,es,fr \
   --assets-dir output/channel \
   --serve-existing
 ```
 
-The new commands never use the legacy mock script, translation, or speech fallbacks.
+A preview never consumes the continuous queue or publishes to Cloudflare.
 
-## Nonstop local channel
+## Run the nonstop channel locally
 
-Run two persisted editions nonstop with three prepared languages:
+Two saved editions:
 
 ```bash
 .venv/bin/news-channel air \
@@ -134,42 +93,178 @@ Run two persisted editions nonstop with three prepared languages:
   --port 8766
 ```
 
-The supervisor prepares the next visit while the current one plays, alternates ready topics, checkpoints the current generation, and replays retained coverage if no fresh edition is ready. The browser polls the lightweight channel descriptor and changes editions or languages without a page reload.
-
-Use the live 21-topic News Pulse source instead of saved editions:
+Live 21-topic ingest without Cloudflare publication:
 
 ```bash
 .venv/bin/news-channel air \
   --live \
   --languages en,es,fr \
-  --output-dir output/air-live \
+  --output-dir output/air-local \
+  --host 127.0.0.1 \
   --port 8766
 ```
 
-Latest JSON is preferred, with topic RSS fallback. Each complete accepted visit preserves source order. A newer edition supersedes only an unstarted edition for the same pulse; an airing visit always finishes.
-## Cloudflare deployment
+The supervisor polls `/api/v1/index.json`, `/api/v1/latest.json`, and catalog metadata, falling back to topic RSS when latest JSON fails or omits a topic. It preserves complete editions and source order, supersedes only unstarted work for the same pulse, and selects ready pulses round-robin. The current production run intentionally accepts source editions up to 24 hours old; this does not make older reporting newly reported.
 
-Production: **https://dap.news**
+## Production operation
 
-Staging: **https://dap-news-staging.parrot-act.workers.dev**
+### Do not start a duplicate
 
-Deploy the Worker, static player, Durable Object, and R2 bindings:
+Check first:
 
 ```bash
-wrangler deploy --env staging
-wrangler deploy --env production
+pgrep -af "news-channel air"
+curl --fail --silent https://dap.news/health
+curl --fail --silent "https://dap.news/api/channel?view=status" | python3 -m json.tool
 ```
 
-Publisher tokens are stored as Cloudflare secrets and in local, gitignored files under `data/` with mode 0600. To run the local producer and publish each prepared edition to production:
+The production publisher uses one persistent output directory and one loopback port. Do not start another command with a different output directory against the same production channel.
+
+### Start or restart the production producer
+
+The established production settings are `output/air-robotics-full`, port `8767`, a five-minute poll, and a 24-hour source-age window:
 
 ```bash
-.venv/bin/news-channel air \
+mkdir -p output/logs
+nohup caffeinate -dims .venv/bin/news-channel air \
   --live \
   --languages en,es,fr \
-  --output-dir output/air-live \
+  --freshness-sec 86400 \
+  --output-dir output/air-robotics-full \
   --publish-url https://dap.news \
   --publish-token-file data/dap_news_production_token \
-  --port 8766
+  --host 127.0.0.1 \
+  --port 8767 \
+  --poll-interval 300 \
+  >> output/logs/air-24-7.log 2>&1 &
 ```
 
-The producer uploads media through authenticated Worker endpoints. The Worker writes to R2, verifies public media before posting the generation descriptor, and the Durable Object advances current and pending editions at complete-visit boundaries.
+`caffeinate` prevents idle sleep while that process runs. Keep the Mac connected to power. Closing a terminal or coding-agent session does not replace this producer. For restart resilience after login, install the launchd job described below instead of relying only on `nohup`.
+
+On restart, SQLite retains edition visits and round-robin turns; `checkpoint.json` retains current and pending local generations. An existing `channel.json` is reused rather than regenerated. Do not delete `output/air-robotics-full/` during routine recovery.
+
+### Inspect and stop
+
+```bash
+tail -f output/logs/air-24-7.log
+.venv/bin/python - <<'PY'
+import sqlite3
+con = sqlite3.connect("output/air-robotics-full/editions.sqlite")
+print(list(con.execute("select state, count(*) from editions group by state order by state")))
+print(list(con.execute("select pulse, state, edition_at from editions where state in ('airing', 'preparing') order by arrival")))
+PY
+```
+
+Stop only the intended PID:
+
+```bash
+kill <PRODUCER_PID>
+```
+
+Do not use a broad `pkill` and do not restart merely because the next packet is still generating. Cloudflare keeps the current edition available and marks replays with their original edition time. A failed build leaves the current public generation intact.
+
+### launchd supervision
+
+On the producer Mac, install the user launchd job with:
+
+```bash
+bash scripts/install_producer_launchd.sh
+```
+
+This generates a job for the current checkout, uses the established production command, starts at login, and restarts on unexpected exit. Inspect or stop it with:
+
+```bash
+launchctl print "gui/$(id -u)/news.dap.producer"
+launchctl kickstart "gui/$(id -u)/news.dap.producer"
+bash scripts/uninstall_producer_launchd.sh
+```
+
+The uninstall script stops and removes only this user job; it does not delete media or queue state. A launchd user agent requires the user session to be logged in.
+
+## Cloudflare deployment
+
+### One-time resources and publisher credentials
+
+Use separate staging and production buckets and Durable Object namespaces:
+
+```bash
+npx wrangler r2 bucket create dap-news-media-staging
+npx wrangler r2 bucket create dap-news-media
+npx wrangler secret put PUBLISH_TOKEN --env staging
+npx wrangler secret put PUBLISH_TOKEN --env production
+```
+
+Store the corresponding publisher token in a local gitignored file with mode `0600`:
+
+```bash
+mkdir -p data
+chmod 700 data
+chmod 600 data/dap_news_production_token
+```
+
+Never print the token or commit `data/`. A normal code deployment does not require token rotation.
+
+Apply the declared R2 lifecycle policies:
+
+```bash
+npx wrangler r2 bucket lifecycle set dap-news-media-staging \
+  --file deploy/r2-lifecycle.staging.json
+npx wrangler r2 bucket lifecycle set dap-news-media \
+  --file deploy/r2-lifecycle.production.json
+```
+
+`editions/` expires after 7 days in staging and 30 days in production. `keep/` holds the permanent emergency edition; `recovery/` and `descriptors/` hold committed recovery records. Those three prefixes intentionally have no expiration rule. Ordinary application paths do not delete R2 objects.
+
+### Deploy and verify
+
+Always check staging first:
+
+```bash
+npm run deploy:staging
+curl --fail --silent https://dap-news-staging.parrot-act.workers.dev/health
+curl --fail --silent \
+  "https://dap-news-staging.parrot-act.workers.dev/api/channel?view=status" | python3 -m json.tool
+```
+
+Publish a saved fixture to staging by replacing the output directory and token file in the production command with staging-specific values. Do not point test fixtures at production. After staging playback, language switching, media ranges, generation handoff, and recovery pass:
+
+```bash
+npm run deploy:production
+curl --fail --silent https://dap.news/health
+```
+
+The producer uploads immutable media and provenance documents, verifies cache-busted public HEAD responses and byte sizes, then submits one authenticated descriptor. The Worker stores descriptors under `descriptors/`, recovery state under `recovery/`, and a verified emergency copy under `keep/`. On coordinator reconstruction, R2 restores current/pending state or falls back to the emergency replay.
+
+## Player changes
+
+Edit `cloudflare/assets/index.html` and `player.js`, then synchronize the loopback copies:
+
+```bash
+cp cloudflare/assets/index.html src/news_channel/live/player/index.html
+cp cloudflare/assets/player.js src/news_channel/live/player/player.js
+npm test
+```
+
+The player polls `/api/channel?view=status` and downloads the full multilingual descriptor only at generation changes or media recovery. Language changes preflight the target and restore the previous language on failure. Pause is deliberate; resume rejoins the current channel position. Replay state includes the original edition timestamp.
+
+## Current boundaries
+
+- Current production narration is a range-capable WAV per language per edition. Audio-only HLS, moving live playlists, and hls.js remain target work in the PRD; do not claim they are shipped.
+- English, Spanish, and French are enabled. African languages require both a configured TranslatePsy pair and a real QVAC speech profile before appearing in the picker.
+- The coordinator preserves generations and emergency recovery; it does not yet maintain HLS media/discontinuity sequence counters.
+- Full-screen was deliberately removed in the accepted UI handoff.
+- No semantic judging, transcription review, image-quality model, routine human approval, or per-viewer inference belongs in this production path.
+
+## Legacy hourly pipeline
+
+The original `run`, `stream`, `distribute`, and legacy `ingest` commands remain compatibility entry points. They are not the DAP.news production architecture. Their OpenAI, CPU-TTS, MP4, HLS, Icecast, and Upload-Post settings remain isolated from live QVAC playout.
+
+For the legacy hourly bulletin only:
+
+```bash
+.venv/bin/pip install -e ".[llm]"
+cp .env.example .env
+bash scripts/run_hourly.sh
+```
+
+See `deploy/Caddyfile` and `deploy/mediamtx.example.yml` for legacy examples, not current Cloudflare production. Historical planning documents are under `docs/archive/`.

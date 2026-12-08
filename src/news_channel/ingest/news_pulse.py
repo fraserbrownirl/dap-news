@@ -21,9 +21,8 @@ NS = {"atom": "http://www.w3.org/2005/Atom", "dc": "http://purl.org/dc/elements/
 def _source_from_url(url: str) -> str:
     host = urlparse(url).netloc.lower()
     parts = [p for p in urlparse(url).path.split("/") if p]
-    if host.endswith("x.com") or host.endswith("twitter.com"):
-        if parts and parts[0] not in {"i", "intent"}:
-            return parts[0]
+    if host.endswith(("x.com", "twitter.com")) and parts and parts[0] not in {"i", "intent"}:
+        return parts[0]
     return host or "News Pulse"
 
 
@@ -74,7 +73,7 @@ def _parse_item(item: dict[str, Any], *, default_topics: list[str] | None = None
     published_at = None
     if published_raw:
         try:
-            published_at = datetime.fromisoformat(str(published_raw).replace("Z", "+00:00"))
+            published_at = datetime.fromisoformat(str(published_raw))
         except ValueError:
             published_at = None
     return PulseStory(

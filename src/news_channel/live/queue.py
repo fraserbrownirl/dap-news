@@ -142,7 +142,11 @@ class EditionQueue:
         rooms = room_mapping()
         rooms[data["pulse"]] = data["room"]
         return make_edition(
-            data["pulse"], parse_time(data.get("editionAt")), data["items"], rooms, raw=data
+            data["pulse"],
+            parse_time(data.get("editionAt")),
+            data["items"],
+            rooms,
+            raw=data.get("raw") or data,
         )
 
     def mark_ready(self, edition_id: str, artifact_path: str) -> bool:
@@ -163,26 +167,54 @@ class EditionQueue:
             (edition_id,),
         )
 
-    def next_ready(
+    def _ready_row(self, edition_id: str | None = None):
+        params: tuple[str, ...] = ()
+        identity = ""
+        if edition_id is not None:
+            identity = "AND e.id=?"
+            params = (edition_id,)
+        return self.db.execute(
+            f"""
+            SELECT e.*,COALESCE(p.last_turn,0) AS last_turn
+            FROM editions e
+            LEFT JOIN pulse_turns p ON p.pulse=e.pulse
+            WHERE e.state='ready' {identity}
+            ORDER BY last_turn,e.arrival
+            LIMIT 1
+            """,
+            params,
+        ).fetchone()
+
+    def ready_candidate(
         self, now: datetime | None = None, freshness_sec: int = 7200
     ) -> tuple[Edition, str] | None:
         moment = now or utcnow()
         self.db.execute("BEGIN IMMEDIATE")
         try:
             self._expire(moment, freshness_sec)
-            rows = self.db.execute(
-                """
-                SELECT e.*,COALESCE(p.last_turn,0) AS last_turn
-                FROM editions e
-                LEFT JOIN pulse_turns p ON p.pulse=e.pulse
-                WHERE e.state='ready'
-                ORDER BY last_turn,e.arrival
-                """
-            ).fetchall()
-            if not rows:
+            row = self._ready_row()
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+        if row is None:
+            return None
+        return self.edition(row["id"]), row["artifact_path"]
+
+    def next_ready(
+        self,
+        now: datetime | None = None,
+        freshness_sec: int = 7200,
+        edition_id: str | None = None,
+    ) -> tuple[Edition, str] | None:
+        moment = now or utcnow()
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._expire(moment, freshness_sec)
+            row = self._ready_row(edition_id)
+            if row is None:
                 self.db.execute("COMMIT")
                 return None
-            row = rows[0]
             turn = (
                 int(self.db.execute("SELECT value FROM metadata WHERE key='turn'").fetchone()[0])
                 + 1

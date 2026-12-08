@@ -18,7 +18,7 @@ def _setup_logging(verbose: bool) -> None:
 
 
 def main(argv: list[str] | None = None, worker_factory=None) -> int:
-    parser = argparse.ArgumentParser(description="Hourly AI News Channel")
+    parser = argparse.ArgumentParser(description="Local-QVAC continuous news channel")
     parser.add_argument("-c", "--config", default="config.yaml")
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)

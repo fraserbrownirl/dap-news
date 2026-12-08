@@ -5,7 +5,7 @@ import hmac
 import os
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -32,8 +32,8 @@ def _sign(
     signed = sorted(headers)
     canonical_headers = "".join(f"{name}:{headers[name].strip()}\n" for name in signed)
     signed_headers = ";".join(signed)
-    canonical_request = "\n".join(
-        ["PUT", canonical_uri, "", canonical_headers, signed_headers, payload_hash]
+    canonical_request = (
+        f"PUT\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
     )
     datestamp = amz_date[:8]
     scope = f"{datestamp}/{region}/{service}/aws4_request"
@@ -77,7 +77,7 @@ class R2Store:
         self._public_base = public_base.rstrip("/")
         self._transport = transport
         self._sleeper = sleeper
-        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._now = now or (lambda: datetime.now(UTC))
 
     def put(self, key: str, body: bytes, content_type: str) -> str:
         host = f"{self._account_id}.r2.cloudflarestorage.com"

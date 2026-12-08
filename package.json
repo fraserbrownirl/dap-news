@@ -3,7 +3,20 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "test": "node --test tests/js/*.test.js",
+    "test:syntax": "node --check cloudflare/worker.js && node --check cloudflare/assets/player.js && node --check worker/qvac.mjs && node --check worker/qvac-media.mjs",
+    "deploy:staging": "wrangler deploy --env staging",
+    "deploy:production": "wrangler deploy --env production"
+  },
   "dependencies": {
     "@qvac/sdk": "0.26.0"
+  },
+  "devDependencies": {
+    "jsdom": "31.0.1",
+    "wrangler": "4.171.1"
+  },
+  "overrides": {
+    "zod": "4.6.6"
   }
 }

@@ -144,7 +144,7 @@ def run_preview(args) -> int:
 
 def run_air(args, config) -> int:
     from .air import AirService, ChannelState, serve_channel
-    from .editions import fetch_editions, load_edition
+    from .editions import fetch_editions, load_edition, write_source_documents
     from .preview import load_bundle
     from .producer import produce_stories
     from .queue import EditionQueue
@@ -181,6 +181,7 @@ def run_air(args, config) -> int:
 
     def build(edition):
         directory = output / "editions" / edition.id
+        write_source_documents(edition, directory)
         if (directory / "channel.json").is_file():
             bundle = load_bundle(directory)
             bundle["artifact_path"] = str(directory)
@@ -191,8 +192,15 @@ def run_air(args, config) -> int:
                 languages,
                 timeout=args.timeout,
             )
+        bundle.update(
+            {
+                "editionAt": edition.edition_at.isoformat() if edition.edition_at else None,
+                "pulse": edition.pulse,
+                "room": edition.room,
+            }
+        )
         if publisher:
-            bundle = publisher.publish(bundle, edition.id)
+            bundle = publisher.publish(bundle, edition.id, edition=edition)
         return bundle
 
     service = AirService(

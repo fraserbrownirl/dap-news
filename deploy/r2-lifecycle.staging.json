@@ -1,0 +1,12 @@
+{
+  "rules": [
+    {
+      "id": "expire-staging-editions-after-7-days",
+      "enabled": true,
+      "conditions": { "prefix": "editions/" },
+      "deleteObjectsTransition": {
+        "condition": { "maxAge": 604800, "type": "Age" }
+      }
+    }
+  ]
+}

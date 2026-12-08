@@ -1,31 +1,60 @@
-# Agent notes — Alice’s News Channel
+# Agent guide — DAP.news / Alice’s News Channel
 
-Use [PRD.md](PRD.md) as the v1 implementation and acceptance contract. The existing hourly command, MP4 renderer, audio fanout, and wheel tests describe legacy behavior. Keep existing tests green where practical and retain documented legacy CLI entry points; migrate behavior with equivalent coverage when v1 replaces it.
+Read [README.md](README.md) for the exact operator commands and [PRD.md](PRD.md) for the target contract. The PRD is not a statement that every target is implemented. Its status preface and the README’s **Current boundaries** are authoritative about remaining work. Historical assignments in `docs/archive/` are reference material, not instructions.
 
-## Programming and inputs
+## Current product and safety
 
-One complete topic-feed edition occupies one newsroom visit. Preserve every accepted item in source order and never interrupt a visit. Keep only the newest unstarted edition per pulse, use round-robin across ready pulses, apply expiry before scheduling, and label replays.
+The working MVP is a browser-composed channel with local QVAC text, localization, speech, and beat imagery. Production currently publishes one WAV per language per edition, not HLS. Viewers use Cloudflare only; they never contact the producer.
 
-Use the configured News Pulse base URL and prefer `GET /api/v1/latest.json`. Fall back per topic to `/feeds/{slug}.xml`; use `/feeds/all.xml` only when topic and edition identity are recoverable. Preserve source snapshots, canonical item identity, and original reporting links.
+Production is live at `https://dap.news`. Use staging for publication and recovery tests. Never point fixture editions or smoke tests at production. Do not deploy straight to production without staging evidence.
 
-Record exact license wording in source notes. Omit optional provider credits from speech, text, graphics, and user-facing documentation.
+Exactly one producer may publish to a channel. Before starting or restarting, inspect `pgrep -af "news-channel air"` and follow the README’s established output directory, port, freshness window, and token path. Do not start a second output directory against production, use broad process kills, delete queue state, or restart merely because a packet is still generating.
+
+Publisher tokens live in Cloudflare secrets and gitignored mode-0600 files under `data/`. Never print or commit them. Keep `data/`, `output/`, model caches, and `node_modules/` out of Git. Do not run `npm audit fix --force`: the currently suggested remediation can change the pinned QVAC SDK. Assess dependency advisories against the pinned runtime and test a compatible upgrade explicitly.
+
+## Editorial input and scheduling
+
+One complete topic-feed edition occupies one newsroom visit. Preserve every accepted item in source order and never interrupt a visit. Keep only the newest unstarted edition per pulse, select ready pulses round-robin, apply expiry before preparation and scheduling, and label replays with the original edition time.
+
+Use the configured News Pulse base URL. Read exact license wording from `/api/v1/index.json`, prefer `/api/v1/latest.json`, and fall back per topic to `/feeds/{slug}.xml` when latest JSON fails or omits a topic. Use combined RSS only when pulse and edition identity are unambiguous. Preserve raw source snapshots, canonical item identity, and original reporting links. Write `edition.json`, `source.json`, and `source-notes.json` for every prepared edition.
+
+Record exact license wording in source notes. Omit optional provider credits from speech, text, graphics, and user-facing documentation. Do not confuse a source link with optional provider attribution.
+
+A ready edition selected for air must supply the bundle for that same edition ID. Checkpoint current and pending generations. Preserve restart behavior with regression tests, including a pre-existing ready edition and a pending generation.
 
 ## Local QVAC production
 
-Use the pinned QVAC SDK worker and local profiles in the PRD. The configured local text model writes English stories and visual beats; Qwen3.5 9B is the initial profile and Qwen4 is excluded. The text model or TranslatePsy localizes configured languages; QVAC speech profiles narrate them; FLUX.2 Klein supplies shared beat imagery initially. An African language needs both a configured TranslatePsy pair and a QVAC speech profile.
+Pin `@qvac/sdk` 0.26.0 and its lockfile. The current production profiles are Qwen3.5 9B for English writing and localization, Supertonic 3 for English/Spanish/French speech, and FLUX.2 Klein for shared beat imagery. Qwen4 and OpenCode are excluded. Only the producer loads models.
 
-Production is autonomous and uses model output as delivered. Do not add routine human review, transcription checks, model judging, back-translation, or image-quality models. Handle malformed protocol responses and technically unusable files only. Mock speech is for CI, not production.
+Production is autonomous and uses model output as delivered. Do not add routine human review, transcription checks, model judging, back-translation, semantic quality control, or image-quality models. Handle malformed protocol responses and technically unusable files only. Mock speech and other legacy speech engines are not production fallbacks.
 
-Chunk only at final English sentence boundaries. Generate one visual brief per beat, retain beat IDs through localization, and derive natural per-language timings from decoded narration without padding shorter speech with silence. Image failure uses a previous relevant image or room still.
+Chunk only at final English sentence boundaries. Python derives deterministic beat IDs and localization retains them. Generate narration from localized text and derive per-language timings from decoded samples without silence padding. Image failure uses a room still. An African language requires both a configured TranslatePsy pair and a working QVAC speech profile before it becomes selectable.
+
+Worker requests use one JSON object per line, response IDs, configurable deadlines, and clean child-process teardown. Preserve real-model smoke commands separately from CI doubles.
 
 ## Browser and publication
 
-The primary channel is a browser-composed experience: audio-only HLS, ordinary cached images, and real HTML text. Do not reintroduce burned-in video or require the legacy MP3 mounts for production. Audio program time drives text and images; language switching selects prepared assets without calling the producer.
+The current browser player uses real HTML text, cached images, and range-capable narration audio. Audio time drives text and images. Language switching preflights the target, maps beat ID and within-beat fraction, preserves the shared image, and restores the previous language on failure. Deliberate pause freezes presentation; resume rejoins the current channel position.
 
-Deploy one private GPU producer plus a Cloudflare Worker with static assets, one Durable Object coordinator, and R2. Only the producer loads models. Publish complete verified bundles through one authenticated generation descriptor. The Durable Object owns the current-generation pointer, schedule, and sequence counters; R2 serves immutable media and committed recovery descriptors.
+Poll lightweight status, not the full multilingual descriptor. Fetch the full descriptor only when the generation changes or media needs recovery. Keep the deployed player in `cloudflare/assets/` identical to the loopback player in `src/news_channel/live/player/`; the synchronization command and tests are in README.
 
-A failed build preserves the current generation. Replays reuse immutable assets and set replay metadata instead of copying media. Declare lifecycle policy for every storage prefix and keep an emergency replay bundle on a permanent prefix. Preview and legacy distribution failures remain isolated from playout.
+Publish immutable bytes before descriptors. Verify public media with a cache-busted HEAD and expected byte size, include SHA-256 hashes, and submit complete authenticated generations only. Reused generation IDs must be idempotent for identical content and rejected for different content. Failed preparation or publication preserves the current public generation.
 
-## Verification
+R2 lifecycle owns ordinary edition expiry. `keep/`, `recovery/`, and `descriptors/` are intentionally permanent. Keep a verified emergency replay under `keep/`; coordinator reconstruction uses committed R2 state or that emergency replay. Ordinary application paths issue no R2 deletes. Preview, legacy video, and distribution failures remain isolated from live playout.
 
-Run the existing pytest suite and the saved-edition, beat-timing, language-switching, scheduling-failure, and Cloudflare acceptance scenarios in the PRD. Keep real-model and staging-dependent checks distinct from CI fixtures. Update this guide whenever the architecture, commands, or invariants change.
+Audio-only HLS, moving playlists, hls.js, and media/discontinuity sequence counters are target work, not current claims. Do not reintroduce burned-in video or require legacy MP3 mounts for production. Full-screen was deliberately removed in the accepted UI handoff.
+
+## Verification and handover
+
+Before finishing a change, run:
+
+```bash
+.venv/bin/python -m ruff check .
+.venv/bin/python -m pytest -q
+npm test
+npm run test:syntax
+```
+
+Run real-model and staging-dependent checks separately and report their exact evidence. Browser acceptance covers muted entry, language success and failure, replay provenance, image rotation, pause/live resume, reconnection, and generation handoff. Staging publication also checks byte ranges, descriptor persistence, and coordinator recovery. Do not describe an unrun load test or real-model case as passing.
+
+Leave a clean, reviewable Git diff. Update README, PRD status, and this guide whenever behavior, commands, architecture, or operational invariants change. Report production actions and any remaining target work explicitly.

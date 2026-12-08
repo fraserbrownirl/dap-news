@@ -184,3 +184,19 @@ def test_preview_serves_media_file_with_range(tmp_path):
             assert resp.read() == bytes(range(4, 12))
     finally:
         server.stop()
+
+
+def test_preview_status_poll_omits_full_channel_descriptor(tmp_path):
+    server = PreviewServer(_bundle(tmp_path))
+    server.start()
+    try:
+        import json
+        import urllib.request
+
+        with urllib.request.urlopen(server.url() + "api/channel?view=status", timeout=5) as resp:
+            payload = json.load(resp)
+        assert "channels" not in payload
+        assert payload["languages"] == ["en"]
+        assert payload["default"] == "en"
+    finally:
+        server.stop()

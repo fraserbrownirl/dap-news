@@ -17,7 +17,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Self
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 # The player page lives next to this module.
 _PLAYER_DIR = Path(__file__).resolve().parent / "player"
@@ -186,7 +186,8 @@ def _make_handler(bundle):
             self._route()
 
         def _route(self) -> None:
-            path = urlparse(self.path).path
+            request = urlparse(self.path)
+            path = request.path
             if path in ("/", "/index.html"):
                 try:
                     body = index_path.read_bytes()
@@ -217,6 +218,10 @@ def _make_handler(bundle):
             channel_json = json.dumps(channel_payload, ensure_ascii=False).encode("utf-8")
             media = {Path(k): Path(v) for k, v in current.get("media", {}).items()}
             if path == "/api/channel":
+                if parse_qs(request.query).get("view") == ["status"]:
+                    channel_payload["languages"] = list(channel_payload["channels"])
+                    channel_payload.pop("channels")
+                channel_json = json.dumps(channel_payload, ensure_ascii=False).encode("utf-8")
                 self._send(200, channel_json, _CONTENT_TYPES[".json"])
                 return
             if path == "/api/timeline":

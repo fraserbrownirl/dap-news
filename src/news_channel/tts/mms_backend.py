@@ -18,7 +18,7 @@ class MmsBackend(TtsBackend):
         try:
             import soundfile as sf
             import torch
-            from transformers import VitsModel, AutoTokenizer
+            from transformers import AutoTokenizer, VitsModel
         except ImportError as exc:
             log.warning("MMS dependencies missing: %s", exc)
             from news_channel.tts.mock_backend import MockTtsBackend

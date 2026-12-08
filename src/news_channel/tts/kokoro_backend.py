@@ -45,7 +45,8 @@ class KokoroBackend(TtsBackend):
                     model_path=self.model_path,
                     sample_rate=sample_rate,
                 )
-            except Exception as exc:
+            # Optional legacy engines can fail at arbitrary import or runtime boundaries.
+            except Exception as exc:  # noqa: BLE001
                 log.warning("Kokoro unavailable (%s); falling back to mock", exc)
                 from news_channel.tts.mock_backend import MockTtsBackend
 

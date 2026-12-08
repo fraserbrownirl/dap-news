@@ -1,6 +1,6 @@
 import shutil
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -74,7 +74,7 @@ def test_settle_puts_ts_on_r2_and_leaves_no_local_file(tmp_path: Path):
         public_base="https://pub.example",
         transport=httpx.MockTransport(handler),
         sleeper=lambda _s: None,
-        now=lambda: datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc),
+        now=lambda: datetime(2026, 12, 4, 12, 0, tzinfo=UTC),
     )
     locations = settle_rendered([mp4], {"media": {"r2": {"prefix": "clips"}}}, store=store)
     assert locations["story_en_9x16"] == "https://pub.example/clips/hour/story_en_9x16.ts"

@@ -101,8 +101,10 @@ def _render_wheel(
         return str(path)
 
     filters: list[str] = [
-        f"[0:v]scale={w}:{h},format=yuv420p,"
-        f"drawbox=x=0:y={top_h}:w={w}:h={h - top_h}:color=0x101014:t=fill[base]"
+        (
+            f"[0:v]scale={w}:{h},format=yuv420p,"
+            f"drawbox=x=0:y={top_h}:w={w}:h={h - top_h}:color=0x101014:t=fill[base]"
+        )
     ]
     still_inputs: list[str] = []
     still_index: dict[str, int] = {}
@@ -188,7 +190,7 @@ def _render_wheel(
         "-an",
         str(output),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg wheel failed ({proc.returncode}): {(proc.stderr or '')[-2000:]}")
     log.info("Rendered wheel %s", output)
@@ -287,7 +289,7 @@ def render_primary_visual(
         "-an",
         str(output),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
     if proc.returncode != 0:
         tail = (proc.stderr or "")[-2000:]
         raise RuntimeError(f"ffmpeg visual failed ({proc.returncode}): {tail}")

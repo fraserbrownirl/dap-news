@@ -1,5 +1,7 @@
 # Alice’s News — V1 Product and Implementation Requirements
 
+> **Status, 8 December 2026:** this is the target contract, not an implementation-complete claim. The live MVP already uses complete editions, persistent round-robin scheduling, local QVAC text/speech/FLUX imagery, multilingual WAV playback, replay provenance, and Cloudflare Worker/Durable Object/R2 publication. Audio-only HLS, moving playlists, hls.js, and their sequence counters remain unimplemented targets. Full-screen was deliberately removed in the accepted UI handoff. The production operator currently overrides the two-hour freshness default to 24 hours because of source-edition age. Use README for exact current commands and verification evidence.
+
 ## 1. Product
 
 Alice’s News is an always-available, multilingual web news channel produced entirely by local models through QVAC.
@@ -232,7 +234,7 @@ editions/{edition-id}/
 
 `edition.json` contains edition identity, room, original edition time, ordered stories, shared beats, enabled languages, asset URLs, byte sizes, SHA-256 digests, model profiles, and total duration.
 
-Each localized timeline contains room labels, headline, caption, ordered beat text, and its natural narration timings. Original reporting links remain attached to each story. Record the feed’s exact license wording and retrieval time in `source-notes.json`. Record the feed’s exact license wording and retrieval time in `source-notes.json`.
+Each localized timeline contains room labels, headline, caption, ordered beat text, and its natural narration timings. Original reporting links remain attached to each story. Record the feed’s exact license wording and retrieval time in `source-notes.json`.
 
 Optional provider attribution must not appear in spoken copy, images, public text, or user-facing documentation. Original reporting links remain public where the interface offers a source link.
 
@@ -397,10 +399,10 @@ With provisioned weights and a saved two-story edition, disable feed and externa
 Use unequal narration lengths and at least one three-sentence story. Verify that:
 
 - sentence ranges are contiguous and ordered;
-- every language shares beat boundaries;
+- every language shares beat IDs and image references while keeping its own measured beat boundaries;
 - the first image appears at story start;
 - the second image begins at the measured first-beat end;
-- shorter languages hold their final line;
+- shorter languages keep natural narration durations without inserted silence;
 - the next room’s text begins on its scheduled boundary;
 - an image failure produces a usable still without delaying audio.
 

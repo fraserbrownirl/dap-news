@@ -1,4 +1,6 @@
-# Qwen local coding assignment — Alice’s News milestone 1
+# Historical assignment — Qwen local milestone 1
+
+> Archived on 2026-12-07. This is a record of an earlier assignment, not current agent instructions. Qwen4 is excluded from the production profile and the channel now deploys to Cloudflare. Start with `AGENTS.md` and `README.md` in the repository root.
 
 You are the coding agent for this repository. Work locally in the current checkout using the available file and terminal tools. Do not provision a server, configure Cloudflare, use cloud AI APIs, or deploy anything.
 

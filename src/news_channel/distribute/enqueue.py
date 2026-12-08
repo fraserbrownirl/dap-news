@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +54,7 @@ def enqueue_rendered(
     dist = cfg.get("distribute") or {}
     clips_cfg = cfg.get("clips") or {}
     root = Path(clips_cfg.get("output_dir", "output/clips"))
-    moment = (now or datetime.now(timezone.utc)).isoformat()
+    moment = (now or datetime.now(UTC)).isoformat()
     found: list[Clip] = []
     for lang, script in scripts.items():
         for seg in script.segments:

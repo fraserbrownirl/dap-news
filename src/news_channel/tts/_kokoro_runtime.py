@@ -36,7 +36,7 @@ def render_kokoro(
         _LOADED = key
 
     lang = "en-us"
-    if voice.startswith("ef_") or voice.startswith("em_"):
+    if voice.startswith(("ef_", "em_")):
         lang = "es"
     elif voice.startswith("ff_"):
         lang = "fr-fr"

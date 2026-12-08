@@ -110,3 +110,40 @@ def test_failed_build_keeps_replay_and_edition_retryable(tmp_path):
     service.retry_after = 0
     service.tick(NOW + timedelta(seconds=2))
     assert state.generation == current.id
+
+
+def test_checkpoint_restores_pending_generation(tmp_path):
+    path = tmp_path / "checkpoint.json"
+    state = ChannelState(path)
+    state.publish(bundle("a"), "a", NOW)
+    state.publish(bundle("b"), "b", NOW + timedelta(seconds=5))
+
+    restored = ChannelState(path)
+    assert restored.restore() is True
+    assert restored.pending["generation"] == "b"
+    assert restored.snapshot(NOW + timedelta(seconds=9))["generation"] == "a"
+    assert restored.snapshot(NOW + timedelta(seconds=10))["generation"] == "b"
+
+
+def test_existing_ready_edition_keeps_its_identity_and_is_not_rebuilt(tmp_path):
+    first = edition("first", "robotics")
+    second = edition("second", "world-news")
+    queue = EditionQueue(tmp_path / "queue.db")
+    queue.observe([first, second], NOW)
+    claimed = queue.claim_next(NOW)
+    queue.mark_ready(claimed.id, f"/tmp/{claimed.id}")
+    state = ChannelState()
+    built = []
+
+    def build(current):
+        built.append(current.id)
+        return bundle(current.items[0].id)
+
+    service = AirService(queue, list, build, state)
+    service.prepare_next(NOW + timedelta(seconds=1))
+
+    assert built == [first.id]
+    assert state.current["generation"] == first.id
+    assert state.current["bundle"]["timeline"]["headline"] == "first"
+    assert queue.states()[first.id] == "airing"
+    assert queue.states()[second.id] == "pending"

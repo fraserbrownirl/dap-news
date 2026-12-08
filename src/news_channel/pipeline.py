@@ -4,7 +4,7 @@ import json
 import logging
 import shutil
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +37,7 @@ def run_hourly(
     paths = project_paths(cfg)
     ensure_dirs(paths["work"], paths["bulletins"], paths["logs"], paths["current"], paths["hls"])
 
-    bulletin_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%MZ") + "-" + uuid.uuid4().hex[:8]
+    bulletin_id = datetime.now(UTC).strftime("%Y%m%dT%H%MZ") + "-" + uuid.uuid4().hex[:8]
     artifact_dir = paths["bulletins"] / bulletin_id
     work_dir = paths["work"] / bulletin_id
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -177,7 +177,7 @@ def run_hourly(
         return result
 
     except Exception as exc:
-        log.exception("Bulletin run failed: %s", exc)
+        log.exception("Bulletin run failed")
         failed = paths["logs"] / f"failed_{bulletin_id}.log"
         failed.write_text(str(exc), encoding="utf-8")
         # Leave output/current untouched — stream keeps last good bulletin.

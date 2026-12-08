@@ -117,6 +117,14 @@ class ChannelState:
                 **self.current,
                 "started": self.current["started"].isoformat(),
             },
+            "pending": (
+                {
+                    **self.pending,
+                    "available": self.pending["available"].isoformat(),
+                }
+                if self.pending
+                else None
+            ),
             "media": self.media,
         }
         temporary = self.checkpoint_path.with_suffix(".next")
@@ -129,7 +137,11 @@ class ChannelState:
         data = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
         current = data["current"]
         current["started"] = datetime.fromisoformat(current["started"])
+        pending = data.get("pending")
+        if pending:
+            pending["available"] = datetime.fromisoformat(pending["available"])
         self.current = current
+        self.pending = pending
         self.media = data["media"]
         return True
 
@@ -163,22 +175,34 @@ class AirService:
     def prepare_next(self, now: datetime) -> bool:
         if not self.state.needs_program or time.monotonic() < self.retry_after:
             return False
-        edition = self.queue.claim_next(now, freshness_sec=self.freshness_sec)
-        if edition is None:
-            return False
+        claimed = None
         try:
+            candidate = self.queue.ready_candidate(now, freshness_sec=self.freshness_sec)
+            if candidate:
+                edition, _artifact = candidate
+            else:
+                claimed = self.queue.claim_next(now, freshness_sec=self.freshness_sec)
+                if claimed is None:
+                    return False
+                edition = claimed
             bundle = self.builder(edition)
-            if not self.queue.mark_ready(edition.id, bundle.get("artifact_path", "")):
+            if claimed is not None and not self.queue.mark_ready(
+                edition.id, bundle.get("artifact_path", "")
+            ):
                 return False
+            selected = self.queue.next_ready(
+                now,
+                freshness_sec=self.freshness_sec,
+                edition_id=edition.id,
+            )
+            if selected:
+                self.state.publish(bundle, edition.id, now)
+            return True
         except Exception:
-            self.queue.retry(edition.id)
+            if claimed is not None:
+                self.queue.retry(claimed.id)
             self.retry_after = time.monotonic() + min(60, self.poll_interval)
             raise
-        selected = self.queue.next_ready(now, freshness_sec=self.freshness_sec)
-        if selected:
-            selected_edition, _artifact = selected
-            self.state.publish(bundle, selected_edition.id, now)
-        return True
 
     def tick(self, now: datetime) -> None:
         monotonic = time.monotonic()

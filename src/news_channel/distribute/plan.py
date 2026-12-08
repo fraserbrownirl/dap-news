@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from news_channel.distribute.records import Assignment, Budget, Channel, Clip, Hold, Post
@@ -168,7 +168,7 @@ def _held(holds: list[Hold], channel_id: str, target: str, now: datetime) -> boo
 
 
 def _target_date(channel: Channel, now: datetime) -> str:
-    day = now.astimezone(timezone.utc).date() + timedelta(days=channel.min_lead_days)
+    day = now.astimezone(UTC).date() + timedelta(days=channel.min_lead_days)
     return day.isoformat()
 
 
@@ -249,5 +249,5 @@ def _parse_dt(value: str) -> datetime:
     text = value.replace("Z", "+00:00")
     parsed = datetime.fromisoformat(text)
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     return parsed

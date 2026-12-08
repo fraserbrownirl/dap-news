@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from news_channel.distribute.plan import Plan, load_distribution, plan_posts
@@ -49,7 +49,7 @@ def drain(
     dry_run: bool = False,
     posters: dict | None = None,
 ) -> DrainResult:
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     dist = cfg.get("distribute") or {}
     retain = int(dist.get("retain_days", 3))
     queue = ClipQueue(Path(dist.get("queue_path", "data/distribute_queue.json")))

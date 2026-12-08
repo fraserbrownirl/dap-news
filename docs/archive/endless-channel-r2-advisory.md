@@ -1,4 +1,6 @@
-# Advisory: R2, HLS, and deletion
+# Historical advisory: R2, HLS, and deletion
+
+> Archived on 2026-12-07. This is reference material derived from a different project. It is not a description of the current DAP.news implementation. Current operator and recovery behavior lives in the root `README.md`.
 
 Drawn from how Endless Channel (`~/Dev/endless-channel`, aired at meme.tg) actually runs. The useful split is small: the origin owns the playlist, R2 owns immutable segment bytes, and nothing in the app deletes an R2 object.
 

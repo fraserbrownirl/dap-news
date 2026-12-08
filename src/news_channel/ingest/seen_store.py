@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 
@@ -23,17 +23,17 @@ class SeenStore:
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"seen": self._data, "updated_at": datetime.now(timezone.utc).isoformat()}
+        payload = {"seen": self._data, "updated_at": datetime.now(UTC).isoformat()}
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         tmp.replace(self.path)
 
     def _prune(self) -> None:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=self.retention_days)
+        cutoff = datetime.now(UTC) - timedelta(days=self.retention_days)
         kept: dict[str, str] = {}
         for key, iso in self._data.items():
             try:
-                ts = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+                ts = datetime.fromisoformat(iso)
             except ValueError:
                 continue
             if ts >= cutoff:
@@ -44,7 +44,7 @@ class SeenStore:
         return key in self._data
 
     def mark_many(self, keys: list[str]) -> None:
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(UTC).isoformat()
         for key in keys:
             if key:
                 self._data[key] = now

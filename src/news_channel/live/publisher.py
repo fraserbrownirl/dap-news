@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import mimetypes
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
+
+from .editions import Edition
 
 
 class PublishError(RuntimeError):
@@ -49,9 +53,63 @@ class CloudflarePublisher:
                 time.sleep(0.5 * (2**attempt))
         raise PublishError(str(last or "Cloudflare publish failed"))
 
-    def publish(self, bundle: dict, generation: str) -> dict:
+    def _verify(self, public_url: str, expected_size: int) -> None:
+        remote = urlsplit(public_url)
+        base = urlsplit(self.base_url)
+        if (remote.scheme, remote.netloc) != (base.scheme, base.netloc):
+            raise PublishError("publisher returned an unexpected media origin")
+        actual_size = -1
+        for attempt in range(3):
+            response = self._request(
+                "HEAD",
+                remote.path,
+                params={"verify": time.time_ns()},
+            )
+            try:
+                actual_size = int(response.headers.get("Content-Length", ""))
+            except ValueError:
+                actual_size = -1
+            if actual_size < 0:
+                ranged = self._request(
+                    "GET",
+                    remote.path,
+                    headers={"Range": "bytes=0-0"},
+                    params={"verify": time.time_ns()},
+                )
+                content_range = ranged.headers.get("Content-Range", "")
+                total = content_range.rsplit("/", 1)[-1]
+                if total.isdigit():
+                    actual_size = int(total)
+            if response.status_code == 200 and actual_size == expected_size:
+                return
+            if attempt < 2:
+                time.sleep(0.5 * (2**attempt))
+        raise PublishError(
+            f"public verification failed: {public_url}; expected {expected_size} bytes, "
+            f"received {actual_size}"
+        )
+
+    def _upload(self, key: str, content: bytes, content_type: str) -> dict:
+        digest = hashlib.sha256(content).hexdigest()
+        response = self._request(
+            "PUT",
+            f"/api/media/{key}",
+            content=content,
+            headers={"Content-Type": content_type, "X-Content-SHA256": digest},
+        )
+        public_url = response.json()["url"]
+        self._verify(public_url, len(content))
+        return {
+            "url": public_url,
+            "key": key,
+            "bytes": len(content),
+            "sha256": digest,
+        }
+
+    def publish(self, bundle: dict, generation: str, *, edition: Edition | None = None) -> dict:
         remote = copy.deepcopy(bundle)
         replacements = {}
+        assets = []
         for media_url, local_path in bundle["media"].items():
             path = Path(local_path)
             if not path.is_file():
@@ -59,28 +117,43 @@ class CloudflarePublisher:
             filename = Path(media_url).name
             key = f"editions/{generation}/{filename}"
             content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-            response = self._request(
-                "PUT",
-                f"/api/media/{key}",
-                content=path.read_bytes(),
-                headers={"Content-Type": content_type},
-            )
-            public_url = response.json()["url"]
-            head = self._request("HEAD", public_url[len(self.base_url) :])
-            if head.status_code != 200:
-                raise PublishError(f"public verification failed: {public_url}")
-            replacements[media_url] = public_url
+            uploaded = self._upload(key, path.read_bytes(), content_type)
+            replacements[media_url] = uploaded["url"]
+            assets.append(uploaded)
         for timeline in remote["channels"].values():
             for beat in timeline["beats"]:
                 beat["audio"] = replacements[beat["audio"]]
                 beat["image"] = replacements[beat["image"]]
-        self._request(
-            "POST",
-            "/api/publish",
-            json={
-                "generation": generation,
-                "default": "en",
-                "channels": remote["channels"],
-            },
-        )
+
+        descriptor = {
+            "generation": generation,
+            "default": "en",
+            "channels": remote["channels"],
+            "assets": assets,
+        }
+        if edition is not None:
+            root = Path(bundle["artifact_path"])
+            documents = {}
+            for name in ("edition.json", "source.json", "source-notes.json"):
+                path = root / name
+                if not path.is_file():
+                    raise PublishError(f"missing source document: {path}")
+                documents[name] = self._upload(
+                    f"editions/{generation}/{name}",
+                    path.read_bytes(),
+                    "application/json",
+                )
+            descriptor.update(
+                {
+                    "editionAt": (
+                        edition.edition_at.isoformat() if edition.edition_at else None
+                    ),
+                    "pulse": edition.pulse,
+                    "room": edition.room,
+                    "editionDocument": documents["edition.json"]["url"],
+                    "sourceSnapshot": documents["source.json"]["url"],
+                    "sourceNotes": documents["source-notes.json"]["url"],
+                }
+            )
+        self._request("POST", "/api/publish", json=descriptor)
         return remote
