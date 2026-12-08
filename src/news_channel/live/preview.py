@@ -12,12 +12,16 @@ Usage from Python::
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Self
 from urllib.parse import parse_qs, urlparse
+
+log = logging.getLogger(__name__)
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 # The player page lives next to this module.
 _PLAYER_DIR = Path(__file__).resolve().parent / "player"
@@ -57,6 +61,11 @@ class PreviewServer:
     # -- lifecycle ---------------------------------------------------------
 
     def start(self) -> None:
+        if self._host not in _LOOPBACK_HOSTS:
+            log.warning(
+                "PreviewServer binding to non-loopback host %s without authentication",
+                self._host,
+            )
         server = ThreadingHTTPServer((self._host, self._port), _make_handler(self._bundle))
         self._port = server.server_address[1]
         self._server = server

@@ -100,10 +100,20 @@ function descriptor(generation = 'edition-1', editionAt = '2026-12-07T12:00:00Z'
   };
 }
 
-function publishRequest(body) {
+const TEST_TOKEN = 'test-token';
+const TEST_ORIGIN = 'https://channel.test';
+
+function coordinatorEnv(bucket) {
+  return { MEDIA: bucket, PUBLISH_TOKEN: TEST_TOKEN, SITE_ORIGIN: TEST_ORIGIN };
+}
+
+function publishRequest(body, { token = TEST_TOKEN, origin = TEST_ORIGIN } = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (origin) headers['X-Channel-Origin'] = origin;
   return new Request('https://coordinator/publish', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(body),
   });
 }
@@ -114,7 +124,7 @@ test('publication stores provenance, emergency media, and recoverable state', as
   bucket.seed('editions/edition-1/story-b0.png', 'image');
   bucket.seed('editions/edition-1/source-notes.json', '{}', 'application/json');
   const ctx = context();
-  const coordinator = new ChannelCoordinator(ctx, { MEDIA: bucket });
+  const coordinator = new ChannelCoordinator(ctx, coordinatorEnv(bucket));
   const body = descriptor();
 
   const published = await coordinator.fetch(publishRequest(body));
@@ -143,7 +153,7 @@ test('publication stores provenance, emergency media, and recoverable state', as
   assert.equal(scheduled.next.pulse, 'climate');
   assert.ok(scheduled.next.in > 0 && scheduled.next.in <= 2);
 
-  const recovered = new ChannelCoordinator(context(), { MEDIA: bucket });
+  const recovered = new ChannelCoordinator(context(), coordinatorEnv(bucket));
   const restored = await (await recovered.fetch(new Request('https://coordinator/channel'))).json();
   assert.equal(restored.generation, 'edition-1');
   assert.equal(restored.channels.en.beats[0].audio, body.channels.en.beats[0].audio);
@@ -168,7 +178,7 @@ test('status reads never write; one alarm hands off to the pending edition', asy
   seedEdition(bucket, 'edition-2');
   seedEdition(bucket, 'edition-3');
   const ctx = context();
-  const coordinator = new ChannelCoordinator(ctx, { MEDIA: bucket });
+  const coordinator = new ChannelCoordinator(ctx, coordinatorEnv(bucket));
   await coordinator.fetch(publishRequest(descriptor()));
   for (let i = 0; i < 5; i += 1) await coordinator.fetch(new Request('https://coordinator/channel?view=status'));
   assert.deepEqual(ctx.alarms, [], 'polling must not schedule alarms');
@@ -199,7 +209,7 @@ test('a published descriptor is served from R2 with immutable caching', async ()
     MEDIA: bucket,
     CHANNEL: { idFromName: () => 'primary', get: () => { throw new Error('coordinator must not be asked'); } },
   };
-  await new ChannelCoordinator(context(), { MEDIA: bucket }).fetch(publishRequest(descriptor()));
+  await new ChannelCoordinator(context(), coordinatorEnv(bucket)).fetch(publishRequest(descriptor()));
   const response = await worker.fetch(new Request('https://channel.test/api/channel?generation=edition-1'), env);
   assert.equal(response.status, 200);
   assert.match(response.headers.get('Cache-Control'), /immutable/);
@@ -233,11 +243,11 @@ test('coordinator reconstruction falls back to the permanent emergency edition',
   bucket.seed('editions/edition-1/channel-en.wav', 'audio');
   bucket.seed('editions/edition-1/story-b0.png', 'image');
   bucket.seed('editions/edition-1/source-notes.json', '{}', 'application/json');
-  const coordinator = new ChannelCoordinator(context(), { MEDIA: bucket });
+  const coordinator = new ChannelCoordinator(context(), coordinatorEnv(bucket));
   await coordinator.fetch(publishRequest(descriptor()));
   await bucket.objects.delete('recovery/state.json');
 
-  const recovered = new ChannelCoordinator(context(), { MEDIA: bucket });
+  const recovered = new ChannelCoordinator(context(), coordinatorEnv(bucket));
   const response = await (await recovered.fetch(new Request('https://coordinator/channel'))).json();
   assert.equal(response.generation, 'edition-1');
   assert.equal(response.replay, true);
@@ -265,7 +275,7 @@ test('a legacy current generation is idempotent before its descriptor is backfil
     started: Date.now(),
     replayCount: 0,
   });
-  const coordinator = new ChannelCoordinator(ctx, { MEDIA: bucket });
+  const coordinator = new ChannelCoordinator(ctx, coordinatorEnv(bucket));
 
   const response = await coordinator.fetch(publishRequest(body));
   assert.equal(response.status, 200);
@@ -320,7 +330,7 @@ test('unpromoted pending edition is never silently overwritten and status expose
   seedEdition(bucket, 'edition-2');
   seedEdition(bucket, 'edition-3');
   const ctx = context();
-  const coordinator = new ChannelCoordinator(ctx, { MEDIA: bucket });
+  const coordinator = new ChannelCoordinator(ctx, coordinatorEnv(bucket));
   assert.equal((await coordinator.fetch(publishRequest(descriptor('edition-1')))).status, 200);
   assert.equal(
     (await coordinator.fetch(publishRequest({ ...descriptor('edition-2', '2026-12-07T13:00:00Z'), pulse: 'climate' }))).status,
@@ -342,7 +352,7 @@ test('stale timestamp check compares instants across Z and +00:00 and rejects ba
   const bucket = new FakeR2();
   seedEdition(bucket, 'edition-1');
   seedEdition(bucket, 'edition-2');
-  const coordinator = new ChannelCoordinator(context(), { MEDIA: bucket });
+  const coordinator = new ChannelCoordinator(context(), coordinatorEnv(bucket));
   assert.equal((await coordinator.fetch(publishRequest(descriptor('edition-1', '2026-12-08T06:25:00Z')))).status, 200);
 
   // Same instant with +00:00 must NOT be treated as earlier than Z.
@@ -351,13 +361,66 @@ test('stale timestamp check compares instants across Z and +00:00 and rejects ba
 
   const malformed = await coordinator.fetch(new Request('https://coordinator/publish', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${TEST_TOKEN}`,
+      'X-Channel-Origin': TEST_ORIGIN,
+    },
     body: '{bad',
   }));
   assert.equal(malformed.status, 400);
 
   const badProvenance = { ...descriptor('edition-3'), sourceNotes: 'https://channel.test/media/recovery/state.json' };
   assert.equal((await coordinator.fetch(publishRequest(badProvenance))).status, 400);
+});
+
+
+test('publication rejects cross-origin media URLs and unauthenticated coordinator calls', async () => {
+  const bucket = new FakeR2();
+  seedEdition(bucket, 'edition-1');
+  const coordinator = new ChannelCoordinator(context(), coordinatorEnv(bucket));
+
+  // Direct DO call without Bearer token must fail closed (401).
+  const unauth = await coordinator.fetch(publishRequest(descriptor('edition-1'), { token: null }));
+  assert.equal(unauth.status, 401);
+
+  // Cross-origin beat media URL must be rejected (400) even with valid pathname prefix.
+  const crossOriginBeat = descriptor('edition-1');
+  crossOriginBeat.channels.en.beats[0].audio = 'https://evil.test/media/editions/edition-1/channel-en.wav';
+  const badBeat = await coordinator.fetch(publishRequest(crossOriginBeat));
+  assert.equal(badBeat.status, 400);
+  assert.match((await badBeat.json()).error, /origin/);
+
+  // Cross-origin provenance URL must also be rejected (400).
+  const crossOriginNotes = {
+    ...descriptor('edition-1'),
+    sourceNotes: 'https://evil.test/media/editions/edition-1/source-notes.json',
+  };
+  const badNotes = await coordinator.fetch(publishRequest(crossOriginNotes));
+  assert.equal(badNotes.status, 400);
+
+  // Outer Worker overwrites any client-supplied X-Channel-Origin with its own deployment origin.
+  const env = {
+    MEDIA: bucket,
+    PUBLISH_TOKEN: TEST_TOKEN,
+    SITE_ORIGIN: TEST_ORIGIN,
+    CHANNEL: {
+      idFromName: () => 'primary',
+      get: () => ({
+        fetch: (input, init) => coordinator.fetch(new Request(input, { duplex: 'half', ...init })),
+      }),
+    },
+  };
+  const forged = await worker.fetch(new Request('https://channel.test/api/publish', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${TEST_TOKEN}`,
+      'X-Channel-Origin': 'https://evil.test',
+    },
+    body: JSON.stringify(crossOriginBeat),
+  }), env);
+  assert.equal(forged.status, 400);
 });
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -14,6 +15,18 @@ import httpx
 from .types import Story
 
 log = logging.getLogger(__name__)
+
+# Cap RSS XML payloads and reject DTD/entity declarations before parsing.
+MAX_RSS_BYTES = 2 * 1024 * 1024
+_DISALLOWED_XML_DECL = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+def _parse_rss_xml(text: str) -> ET.Element:
+    if len(text.encode("utf-8")) > MAX_RSS_BYTES:
+        raise ValueError(f"RSS feed exceeds maximum size of {MAX_RSS_BYTES} bytes")
+    if _DISALLOWED_XML_DECL.search(text):
+        raise ValueError("RSS feed must not contain DOCTYPE or ENTITY declarations")
+    return ET.fromstring(text)
 
 
 DEFAULT_ROOMS = {
@@ -180,7 +193,7 @@ def parse_latest(
 
 
 def parse_topic_rss(text: str, pulse: str, config: dict | None = None) -> Edition | None:
-    root = ET.fromstring(text)
+    root = _parse_rss_xml(text)
     channel = root.find("channel") or root
     rows = []
     for rank, item in enumerate(channel.findall("item"), 1):

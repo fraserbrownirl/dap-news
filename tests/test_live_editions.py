@@ -113,3 +113,17 @@ def test_room_mapping_respects_configured_rooms_exclusively():
     data = {"items": [row("a", "robotics"), row("b", "world-news")]}
     editions = parse_latest(data, config=config)
     assert [(e.pulse, e.room) for e in editions] == [("robotics", "custom")]
+
+
+def test_topic_rss_rejects_doctype_and_oversized_payloads():
+    import pytest
+
+    from news_channel.live.editions import MAX_RSS_BYTES
+
+    dtd = '<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY x "a">]><rss><channel></channel></rss>'
+    with pytest.raises(ValueError, match="DOCTYPE"):
+        parse_topic_rss(dtd, "robotics")
+
+    oversized = "<rss><channel>" + ("a" * (MAX_RSS_BYTES + 1)) + "</channel></rss>"
+    with pytest.raises(ValueError, match="maximum size"):
+        parse_topic_rss(oversized, "robotics")

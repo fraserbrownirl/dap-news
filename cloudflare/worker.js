@@ -16,8 +16,23 @@ function json(data, status = 200) {
   });
 }
 
+const ENCODER = new TextEncoder();
+
+function timingSafeEqualString(a, b) {
+  const left = ENCODER.encode(String(a));
+  const right = ENCODER.encode(String(b));
+  const length = Math.max(left.length, right.length);
+  let diff = left.length ^ right.length;
+  for (let i = 0; i < length; i += 1) {
+    diff |= (left[i] ?? 0) ^ (right[i] ?? 0);
+  }
+  return diff === 0;
+}
+
 function authorized(request, env) {
-  return Boolean(env.PUBLISH_TOKEN) && request.headers.get('Authorization') === `Bearer ${env.PUBLISH_TOKEN}`;
+  if (!env?.PUBLISH_TOKEN) return false;
+  const header = request.headers.get('Authorization') || '';
+  return timingSafeEqualString(header, `Bearer ${env.PUBLISH_TOKEN}`);
 }
 
 function mediaKey(pathname) {
@@ -114,15 +129,17 @@ async function media(request, env, key) {
   return new Response(object?.body || null, { status: range ? 206 : 200, headers });
 }
 
-function publicationError(body) {
+function publicationError(body, expectedOrigin) {
   if (!body || typeof body !== 'object') return 'invalid request body';
   if (!/^[a-zA-Z0-9-]{1,80}$/.test(body.generation || '')) return 'invalid generation';
   if (!body.channels?.en?.duration) return 'generation and channels.en.duration are required';
+  if (!expectedOrigin) return 'channel origin is required';
   const prefix = `/media/editions/${body.generation}/`;
   for (const field of ['sourceNotes', 'sourceSnapshot', 'editionDocument']) {
     if (!body[field]) continue;
     try {
       const url = new URL(body[field]);
+      if (url.origin !== expectedOrigin) return `${field} origin does not match channel`;
       if (!url.pathname.startsWith(prefix)) return `${field} is outside the generation prefix`;
     } catch {
       return `${field} must be an absolute URL`;
@@ -136,6 +153,7 @@ function publicationError(body) {
       for (const field of ['audio', 'image']) {
         try {
           const url = new URL(beat[field]);
+          if (url.origin !== expectedOrigin) return `${field} origin does not match channel`;
           if (!url.pathname.startsWith(prefix)) {
             return `${field} is outside the generation prefix`;
           }
@@ -292,13 +310,20 @@ export class ChannelCoordinator {
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === '/publish' && request.method === 'POST') {
+      if (!authorized(request, this.env)) return json({ error: 'unauthorized' }, 401);
       let body;
       try {
         body = await request.json();
       } catch {
         return json({ error: 'invalid JSON' }, 400);
       }
-      const invalid = publicationError(body);
+      let expectedOrigin = request.headers.get('X-Channel-Origin');
+      if (!expectedOrigin) {
+        expectedOrigin = this.env.SITE_ORIGIN
+          ? new URL(this.env.SITE_ORIGIN).origin
+          : url.origin;
+      }
+      const invalid = publicationError(body, expectedOrigin);
       if (invalid) return json({ error: invalid }, 400);
       const identity = publicationIdentity(body);
       const previousDescriptor = await this.readJSON(`descriptors/${body.generation}.json`);
@@ -458,7 +483,11 @@ export default {
       const id = env.CHANNEL.idFromName('primary');
       return env.CHANNEL.get(id).fetch('https://coordinator/publish', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: request.headers.get('Authorization') || '',
+          'X-Channel-Origin': url.origin,
+        },
         body: request.body,
       });
     }

@@ -18,4 +18,5 @@ assets/anchor/
 models/
 node_modules/
 npm-debug.log*
+.wrangler/
 .DS_Store

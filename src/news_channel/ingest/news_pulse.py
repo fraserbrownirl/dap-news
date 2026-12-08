@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -16,6 +17,8 @@ from news_channel.models import PulseStory
 log = logging.getLogger(__name__)
 
 NS = {"atom": "http://www.w3.org/2005/Atom", "dc": "http://purl.org/dc/elements/1.1/"}
+MAX_RSS_BYTES = 2 * 1024 * 1024
+_DISALLOWED_XML_DECL = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 
 def _source_from_url(url: str) -> str:
@@ -107,6 +110,10 @@ def _parse_envelope(data: dict[str, Any], *, topic: str | None = None) -> list[P
 
 
 def _parse_rss(xml_text: str, *, topic: str | None = None) -> list[PulseStory]:
+    if len(xml_text.encode("utf-8")) > MAX_RSS_BYTES:
+        raise ValueError(f"RSS feed exceeds maximum size of {MAX_RSS_BYTES} bytes")
+    if _DISALLOWED_XML_DECL.search(xml_text):
+        raise ValueError("RSS feed must not contain DOCTYPE or ENTITY declarations")
     root = ET.fromstring(xml_text)
     channel = root.find("channel")
     if channel is None:

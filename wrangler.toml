@@ -26,7 +26,7 @@ name = "dap-news-staging"
 workers_dev = true
 
 [env.staging.vars]
-SITE_ORIGIN = "https://staging.dap.news"
+SITE_ORIGIN = "https://dap-news-staging.parrot-act.workers.dev"
 
 [[env.staging.durable_objects.bindings]]
 name = "CHANNEL"
