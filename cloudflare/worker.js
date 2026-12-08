@@ -270,13 +270,8 @@ export class ChannelCoordinator {
         if (!await this.ctx.storage.get('current')) await this.recoverState();
         return json({ ok: true, generation: body.generation, idempotent: true });
       }
-      let current = await this.ctx.storage.get('current');
-      let pending = await this.ctx.storage.get('pending');
-      if (!current) {
-        await this.recoverState();
-        current = await this.ctx.storage.get('current');
-        pending = await this.ctx.storage.get('pending');
-      }
+      // Promote a pending edition that is already due, so it is never replaced unaired.
+      const { current, pending } = await this.advance();
       for (const existing of [current, pending].filter(Boolean)) {
         if (existing.generation === body.generation) {
           if (publicationIdentity(existing) !== identity) {
@@ -301,16 +296,26 @@ export class ChannelCoordinator {
         const elapsed = Math.max(0, Date.now() - current.started);
         edition.available = current.started + (Math.floor(elapsed / duration) + 1) * duration;
         await this.ctx.storage.put('pending', edition);
+        await this.scheduleHandoff(edition);
       }
       await this.persistState();
-      await this.ctx.storage.setAlarm(Date.now() + 1000);
       return json({ ok: true, generation: body.generation });
     }
     if (url.pathname === '/channel') return json(await this.snapshot(url.searchParams.get('view') === 'status'));
     return json({ error: 'not found' }, 404);
   }
 
-  async snapshot(statusOnly = false) {
+  // One alarm, at the moment the pending edition takes over, so the handoff
+  // happens on time even with no viewers. Status reads never write storage.
+  async scheduleHandoff(pending) {
+    if (!pending || this.alarmAt === pending.available) return;
+    await this.ctx.storage.setAlarm(pending.available);
+    this.alarmAt = pending.available;
+  }
+
+  // Bring current/pending up to date: recover after eviction, promote a due
+  // pending edition, and roll the current edition into its next replay cycle.
+  async advance() {
     let current = await this.ctx.storage.get('current');
     let pending = await this.ctx.storage.get('pending');
     if (!current) {
@@ -319,10 +324,7 @@ export class ChannelCoordinator {
       pending = await this.ctx.storage.get('pending');
     }
     const now = Date.now();
-    if (!current) {
-      await this.ctx.storage.setAlarm(now + 2000);
-      return { status: 'preparing', generation: 'none', position: 0, replay: false, default: 'en', languages: [], channels: statusOnly ? undefined : {} };
-    }
+    if (!current) return { now, current: null, pending: null };
     let changed = false;
     if (pending && now >= pending.available) {
       current = { ...pending, started: now, replayCount: 0 };
@@ -343,7 +345,15 @@ export class ChannelCoordinator {
       }
     }
     if (changed) await this.persistState();
-    await this.ctx.storage.setAlarm(now + 2000);
+    await this.scheduleHandoff(pending);
+    return { now, current, pending: pending || null };
+  }
+
+  async snapshot(statusOnly = false) {
+    const { now, current, pending } = await this.advance();
+    if (!current) {
+      return { status: 'preparing', generation: 'none', position: 0, replay: false, default: 'en', languages: [], channels: statusOnly ? undefined : {} };
+    }
     const response = {
       status: 'live',
       generation: current.generation,
@@ -355,13 +365,18 @@ export class ChannelCoordinator {
       room: current.room,
       sourceNotes: current.sourceNotes,
       languages: Object.keys(current.channels),
+      // The edition scheduled to follow this one, if one is ready; `in` is seconds until it airs.
+      next: pending
+        ? { room: pending.room, pulse: pending.pulse, in: Math.max(0, (pending.available - now) / 1000) }
+        : null,
     };
     if (!statusOnly) response.channels = current.channels;
     return response;
   }
 
   async alarm() {
-    await this.snapshot();
+    this.alarmAt = null;
+    await this.advance();
   }
 }
 
@@ -371,6 +386,21 @@ export default {
     if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
     if (url.pathname === '/health') return json({ ok: true });
     if (url.pathname === '/api/channel') {
+      // A generation's descriptor is immutable once published, so viewers load
+      // it from R2 with long-lived caching instead of asking the coordinator.
+      const generation = url.searchParams.get('generation');
+      if (generation && /^[a-zA-Z0-9-]{1,80}$/.test(generation)) {
+        const stored = await env.MEDIA.get(`descriptors/${generation}.json`);
+        if (stored) {
+          return new Response(stored.body, {
+            headers: {
+              'Content-Type': 'application/json',
+              'Cache-Control': 'public, max-age=31536000, immutable',
+              ...CORS,
+            },
+          });
+        }
+      }
       const id = env.CHANNEL.idFromName('primary');
       return env.CHANNEL.get(id).fetch(`https://coordinator/channel${url.search}`);
     }

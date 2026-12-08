@@ -64,14 +64,16 @@ class FakeR2 {
 
 function context() {
   const values = new Map();
+  const alarms = [];
   return {
     values,
     storage: {
       get: async (key) => values.get(key),
       put: async (key, value) => values.set(key, value),
       delete: async (key) => values.delete(key),
-      setAlarm: async () => {},
+      setAlarm: async (at) => { alarms.push(at); },
     },
+    alarms,
   };
 }
 
@@ -128,6 +130,18 @@ test('publication stores provenance, emergency media, and recoverable state', as
   assert.equal(status.editionAt, body.editionAt);
   assert.deepEqual(status.languages, ['en']);
   assert.equal(status.channels, undefined);
+  assert.equal(status.next, null);
+
+  bucket.seed('editions/edition-2/channel-en.wav', 'audio');
+  bucket.seed('editions/edition-2/story-b0.png', 'image');
+  bucket.seed('editions/edition-2/source-notes.json', '{}', 'application/json');
+  const following = { ...descriptor('edition-2', '2026-12-07T13:00:00Z'), pulse: 'climate', room: 'planet' };
+  assert.equal((await coordinator.fetch(publishRequest(following))).status, 200);
+  const scheduled = await (await coordinator.fetch(new Request('https://coordinator/channel?view=status'))).json();
+  assert.equal(scheduled.generation, 'edition-1');
+  assert.equal(scheduled.next.room, 'planet');
+  assert.equal(scheduled.next.pulse, 'climate');
+  assert.ok(scheduled.next.in > 0 && scheduled.next.in <= 2);
 
   const recovered = new ChannelCoordinator(context(), { MEDIA: bucket });
   const restored = await (await recovered.fetch(new Request('https://coordinator/channel'))).json();
@@ -140,6 +154,56 @@ test('publication stores provenance, emergency media, and recoverable state', as
   changed.channels.en.duration = 3;
   const conflict = await coordinator.fetch(publishRequest(changed));
   assert.equal(conflict.status, 409);
+});
+
+function seedEdition(bucket, generation) {
+  bucket.seed(`editions/${generation}/channel-en.wav`, 'audio');
+  bucket.seed(`editions/${generation}/story-b0.png`, 'image');
+  bucket.seed(`editions/${generation}/source-notes.json`, '{}', 'application/json');
+}
+
+test('status reads never write; one alarm hands off to the pending edition', async () => {
+  const bucket = new FakeR2();
+  seedEdition(bucket, 'edition-1');
+  seedEdition(bucket, 'edition-2');
+  seedEdition(bucket, 'edition-3');
+  const ctx = context();
+  const coordinator = new ChannelCoordinator(ctx, { MEDIA: bucket });
+  await coordinator.fetch(publishRequest(descriptor()));
+  for (let i = 0; i < 5; i += 1) await coordinator.fetch(new Request('https://coordinator/channel?view=status'));
+  assert.deepEqual(ctx.alarms, [], 'polling must not schedule alarms');
+
+  await coordinator.fetch(publishRequest({ ...descriptor('edition-2', '2026-12-07T13:00:00Z'), pulse: 'climate' }));
+  const pending = ctx.values.get('pending');
+  assert.deepEqual(ctx.alarms, [pending.available]);
+  for (let i = 0; i < 5; i += 1) await coordinator.fetch(new Request('https://coordinator/channel?view=status'));
+  assert.equal(ctx.alarms.length, 1, 'an armed handoff is not re-armed by polling');
+
+  // The handoff is due but nobody has polled: a new publication must not replace it unaired.
+  pending.available = Date.now() - 1;
+  ctx.values.set('pending', pending);
+  await coordinator.fetch(publishRequest({ ...descriptor('edition-3', '2026-12-07T14:00:00Z'), pulse: 'world' }));
+  assert.equal(ctx.values.get('current').generation, 'edition-2');
+  assert.equal(ctx.values.get('pending').generation, 'edition-3');
+
+  ctx.values.get('pending').available = Date.now() - 1;
+  await coordinator.alarm();
+  assert.equal(ctx.values.get('current').generation, 'edition-3');
+  assert.equal(ctx.values.get('pending'), undefined);
+});
+
+test('a published descriptor is served from R2 with immutable caching', async () => {
+  const bucket = new FakeR2();
+  seedEdition(bucket, 'edition-1');
+  const env = {
+    MEDIA: bucket,
+    CHANNEL: { idFromName: () => 'primary', get: () => { throw new Error('coordinator must not be asked'); } },
+  };
+  await new ChannelCoordinator(context(), { MEDIA: bucket }).fetch(publishRequest(descriptor()));
+  const response = await worker.fetch(new Request('https://channel.test/api/channel?generation=edition-1'), env);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('Cache-Control'), /immutable/);
+  assert.deepEqual((await response.json()).channels, descriptor().channels);
 });
 
 test('media supports byte ranges and exposes range metadata', async () => {

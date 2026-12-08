@@ -1,5 +1,5 @@
 import readline from 'node:readline';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
   close as closeQvac,
@@ -16,6 +16,30 @@ import { createWavHeader, int16ArrayToBuffer } from '../node_modules/@qvac/sdk/d
 
 const log = (message) => process.stderr.write(`[qvac-media] ${message}\n`);
 const respond = (response) => process.stdout.write(`${JSON.stringify(response)}\n`);
+// The parent closed its end (it exited or was restarted): stop quietly.
+process.stdout.on('error', (error) => {
+  if (error.code === 'EPIPE') process.exit(0);
+  throw error;
+});
+
+// Write via a temporary name so an interrupted run never leaves a partial file
+// under the final name; the producer treats an existing file as finished.
+function writeAtomically(path, bytes) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(`${path}.part`, bytes);
+  renameSync(`${path}.part`, path);
+}
+
+// A model load occasionally times out inside the runtime; one retry is enough.
+async function loadOnceMore(options, family) {
+  try {
+    return await loadModel(options);
+  } catch (error) {
+    log(`${family} model load failed (${error?.message || error}); retrying once`);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    return loadModel(options);
+  }
+}
 
 let speechModel = null;
 let imageModel = null;
@@ -42,10 +66,10 @@ async function releaseImage() {
   }
 }
 
-async function ensureSpeech(language) {
-  if (speechModel?.language === language) return speechModel.id;
+async function ensureSpeech(language, sampleRate) {
+  if (speechModel?.language === language && speechModel.sampleRate === sampleRate) return speechModel.id;
   await releaseSpeech();
-  const id = await loadModel({
+  const id = await loadOnceMore({
     modelSrc: TTS_MULTILINGUAL_SUPERTONIC3_Q8_0,
     modelConfig: {
       ttsEngine: 'supertonic',
@@ -53,6 +77,8 @@ async function ensureSpeech(language) {
       voice: 'F1',
       ttsSpeed: 1.0,
       ttsNumInferenceSteps: 5,
+      // Speech carries nothing audible above 12 kHz; 24 kHz halves the files.
+      ...(sampleRate ? { outputSampleRate: sampleRate } : {}),
     },
     onProgress: (progress) => {
       const percentage = Math.floor(progress.percentage ?? 0);
@@ -61,8 +87,8 @@ async function ensureSpeech(language) {
         log(`speech download ${percentage}%`);
       }
     },
-  });
-  speechModel = { id, language };
+  }, 'speech');
+  speechModel = { id, language, sampleRate };
   log(`speech model loaded for ${language}: ${id}`);
   return id;
 }
@@ -75,7 +101,8 @@ async function speak(request) {
     throw new Error('speak requires an output path');
   }
   const language = request.language || 'en';
-  const modelId = await ensureSpeech(language);
+  const sampleRate = Number.isInteger(request.sampleRate) ? request.sampleRate : undefined;
+  const modelId = await ensureSpeech(language, sampleRate);
   const result = textToSpeech({
     modelId,
     text: request.text,
@@ -83,17 +110,16 @@ async function speak(request) {
     stream: false,
   });
   const pcm = await result.buffer;
-  const sampleRate = (await result.sampleRate) ?? 44100;
+  const producedRate = (await result.sampleRate) ?? sampleRate ?? 44100;
   if (!pcm || pcm.length === 0) throw new Error('TTS returned an empty buffer');
   const audio = int16ArrayToBuffer(pcm);
-  const wav = Buffer.concat([createWavHeader(audio.length, sampleRate), audio]);
-  mkdirSync(dirname(request.output), { recursive: true });
-  writeFileSync(request.output, wav);
-  const durationSeconds = pcm.length / sampleRate;
-  log(`wrote ${request.output}: ${durationSeconds.toFixed(2)}s at ${sampleRate} Hz`);
+  const wav = Buffer.concat([createWavHeader(audio.length, producedRate), audio]);
+  writeAtomically(request.output, wav);
+  const durationSeconds = pcm.length / producedRate;
+  log(`wrote ${request.output}: ${durationSeconds.toFixed(2)}s at ${producedRate} Hz`);
   return {
     path: request.output,
-    sampleRate,
+    sampleRate: producedRate,
     samples: pcm.length,
     durationSeconds,
     language,
@@ -103,7 +129,7 @@ async function speak(request) {
 
 async function ensureImage() {
   if (imageModel) return imageModel.id;
-  const id = await loadModel({
+  const id = await loadOnceMore({
     modelSrc: FLUX_2_KLEIN_4B_Q4_0,
     modelType: 'sdcpp-generation',
     modelConfig: {
@@ -119,7 +145,7 @@ async function ensureImage() {
         log(`image download ${percentage}%`);
       }
     },
-  });
+  }, 'image');
   imageModel = { id };
   log(`image model loaded: ${id}`);
   return id;
@@ -138,15 +164,14 @@ async function plate(request) {
     prompt: request.prompt,
     width: request.width || 768,
     height: request.height || 768,
-    steps: request.steps || 20,
+    steps: request.steps || 4,
     guidance: 3.5,
     cfgScale: 1,
     seed: Number.isFinite(request.seed) ? request.seed : 42,
   });
   const outputs = await result.outputs;
   if (!outputs?.length || !outputs[0]?.length) throw new Error('diffusion returned no image');
-  mkdirSync(dirname(request.output), { recursive: true });
-  writeFileSync(request.output, outputs[0]);
+  writeAtomically(request.output, outputs[0]);
   log(`wrote ${request.output}`);
   return { path: request.output, profile: 'flux_2_klein_4b' };
 }

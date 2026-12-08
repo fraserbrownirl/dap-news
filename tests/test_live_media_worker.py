@@ -134,6 +134,22 @@ def test_preview_serves_timeline_and_player(tmp_path):
         server.stop()
 
 
+def test_preview_serves_tab_icons(tmp_path):
+    server = PreviewServer(_bundle(tmp_path))
+    server.start()
+    try:
+        import urllib.request
+
+        with urllib.request.urlopen(server.url() + "favicon.ico", timeout=5) as resp:
+            assert resp.headers["Content-Type"] == "image/x-icon"
+            assert resp.read()[:4] == b"\x00\x00\x01\x00"
+        with urllib.request.urlopen(server.url() + "apple-touch-icon.png", timeout=5) as resp:
+            assert resp.headers["Content-Type"] == "image/png"
+            assert resp.read()[:8] == b"\x89PNG\r\n\x1a\n"
+    finally:
+        server.stop()
+
+
 def test_preview_missing_media_is_technical_error(tmp_path):
     # Media path registered but file absent on disk -> 503 with a clear error.
     bundle = _bundle(

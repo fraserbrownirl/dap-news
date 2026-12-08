@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,10 @@ from .preview import PreviewServer
 from .queue import EditionQueue
 
 log = logging.getLogger(__name__)
+
+# Local edition folders that can never air again. Published media lives in R2.
+FINISHED_STATES = {"aired", "expired", "superseded"}
+KEEP_LOCAL_DAYS = 3
 
 
 def bundle_duration(bundle: dict) -> float:
@@ -155,6 +160,8 @@ class AirService:
         state: ChannelState,
         poll_interval: float = 300,
         freshness_sec: int = 7200,
+        editions_dir: str | Path | None = None,
+        keep_local_days: float = KEEP_LOCAL_DAYS,
     ):
         self.queue = queue
         self.source = source
@@ -166,6 +173,8 @@ class AirService:
         self.last_poll = 0.0
         self.retry_after = 0.0
         self.previous_generation = "none"
+        self.editions_dir = Path(editions_dir) if editions_dir else None
+        self.keep_local_seconds = keep_local_days * 86400
 
     def poll_source(self, now: datetime) -> None:
         editions = self.source()
@@ -218,6 +227,36 @@ class AirService:
             if self.previous_generation != "none":
                 self.queue.finish(self.previous_generation)
             self.previous_generation = generation
+            self.prune_local()
+
+    def prune_local(self) -> None:
+        """Delete finished local editions once they are a few days old.
+
+        Only aired, expired or superseded editions go; anything current, pending,
+        ready, preparing or unknown to the queue stays. Failures are logged and
+        never affect playout.
+        """
+        if self.editions_dir is None or not self.editions_dir.is_dir():
+            return
+        try:
+            states = self.queue.states()
+            with self.state.lock:
+                keep = {self.state.generation}
+                if self.state.pending:
+                    keep.add(self.state.pending["generation"])
+            cutoff = time.time() - self.keep_local_seconds
+            for directory in self.editions_dir.iterdir():
+                if (
+                    directory.name in keep
+                    or states.get(directory.name) not in FINISHED_STATES
+                    or not directory.is_dir()
+                    or directory.stat().st_mtime > cutoff
+                ):
+                    continue
+                shutil.rmtree(directory)
+                log.info("Removed finished local edition %s", directory.name)
+        except Exception:
+            log.exception("Local edition cleanup failed; continuing")
 
     def run(self) -> None:
         self.queue.recover()

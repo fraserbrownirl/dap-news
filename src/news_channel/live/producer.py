@@ -1,18 +1,63 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
 from pathlib import Path
 
 from .broadcast import (
-    build_multilingual_story,
+    build_preview_bundle,
     combine_story_bundles,
     concatenate_wavs,
+    encode_aac,
+    generate_images,
+    narrate_beats,
 )
 from .cli import write_english
 from .media_worker import QvacMediaWorker
 from .pipeline import localize_document
-from .types import Story
+from .types import BroadcastDocument, Story, document_from_dict
 from .worker import QvacWorker
+
+log = logging.getLogger(__name__)
+
+
+def _write_json(path: Path, data: dict) -> None:
+    partial = path.with_name(path.name + ".part")
+    partial.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    partial.replace(path)
+
+
+def _load_text(path: Path, languages: list[str]) -> dict[str, BroadcastDocument]:
+    """Documents checkpointed by an earlier, interrupted run of this edition."""
+    if not path.is_file():
+        return {}
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))["languages"]
+        return {lang: document_from_dict(saved[lang]) for lang in languages if lang in saved}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def _write_text(
+    story: Story, languages: list[str], text_worker, assets_dir: Path, timeout
+) -> dict[str, BroadcastDocument]:
+    """Write and localize one story, checkpointing so a restart reuses it.
+
+    Media files are named after the text they speak or draw, so reusing the
+    checkpoint keeps every cached narration and image valid.
+    """
+    path = assets_dir / f"{story.id}-text.json"
+    documents = _load_text(path, languages)
+    if "en" not in documents:
+        documents = {"en": write_english(story, text_worker, timeout)}
+    for language in languages[1:]:
+        if language not in documents:
+            documents[language] = localize_document(
+                story, documents["en"], text_worker, language, timeout
+            )
+    _write_json(path, {"languages": {lang: doc.to_dict() for lang, doc in documents.items()}})
+    return documents
 
 
 def produce_stories(
@@ -23,53 +68,80 @@ def produce_stories(
     worker_path: str | None = None,
     media_worker_path: str | None = None,
     timeout: float | None = None,
+    text_worker=None,
+    media_worker=None,
 ) -> dict:
+    """Produce one multilingual channel from complete stories.
+
+    Text runs first with only the language model loaded. Narration then runs
+    one language at a time across every story, and images follow, so each
+    model loads once per edition and only one model family is resident.
+    """
     if languages[0] != "en":
         raise ValueError("English must be the first language")
     assets_dir = Path(assets_dir)
     assets_dir.mkdir(parents=True, exist_ok=True)
-    story_documents = []
-    text_worker = QvacWorker(worker_path=worker_path, timeout=timeout or 600.0)
+    timings: dict[str, float | int] = {"stories": len(stories)}
+    started = clock = time.monotonic()
+
+    def lap(name: str) -> None:
+        nonlocal clock
+        now = time.monotonic()
+        timings[name] = round(now - clock, 1)
+        clock = now
+
+    text_worker = text_worker or QvacWorker(worker_path=worker_path, timeout=timeout or 600.0)
     try:
         text_worker.start()
-        for story in stories:
-            english = write_english(story, text_worker, timeout)
-            documents = {"en": english}
-            for language in languages[1:]:
-                documents[language] = localize_document(
-                    story, english, text_worker, language, timeout
-                )
-            story_documents.append(documents)
+        story_documents = [
+            _write_text(story, languages, text_worker, assets_dir, timeout) for story in stories
+        ]
     finally:
         text_worker.close()
+    lap("text_seconds")
 
-    localized_stories = {language: [] for language in languages}
-    media = QvacMediaWorker(worker_path=media_worker_path, timeout=timeout or 600.0)
+    media = media_worker or QvacMediaWorker(worker_path=media_worker_path, timeout=timeout or 600.0)
+    narrated: dict[str, list[tuple[list[Path], list[float]]]] = {}
     try:
         media.start()
+        for language in languages:
+            narrated[language] = [
+                narrate_beats(media, documents[language], assets_dir, timeout, language)
+                for documents in story_documents
+            ]
+            lap(f"speech_{language}_seconds")
+        media.request({"op": "release", "family": "speech"}, timeout=timeout)
+        images = []
         for story, documents in zip(stories, story_documents):
             fallback = Path("assets/rooms") / f"{story.room or 'desk'}.jpg"
-            bundles = build_multilingual_story(
-                media,
-                documents,
-                story,
-                assets_dir,
-                fallback,
-                timeout=timeout,
-            )
-            for language, story_bundle in bundles.items():
-                localized_stories[language].append(story_bundle)
+            images.append(generate_images(media, documents["en"], assets_dir, fallback, timeout))
+        media.request({"op": "release", "family": "image"}, timeout=timeout)
+        lap("image_seconds")
     finally:
         media.close()
+    timings["images"] = sum(len(paths) for paths in images)
+    timings["image_fallbacks"] = sum(
+        1 for paths in images for path in paths if path.parent != assets_dir
+    )
 
     channel_bundles = {}
-    for language, bundles in localized_stories.items():
-        story_narrations = [
-            Path(bundle["media"][bundle["timeline"]["beats"][0]["audio"]]) for bundle in bundles
-        ]
+    for language in languages:
         narration_path = assets_dir / f"channel-{language}-narration.wav"
-        concatenate_wavs(story_narrations, narration_path)
-        channel_bundles[language] = combine_story_bundles(bundles, narration_path)
+        concatenate_wavs(
+            [path for paths, _durations in narrated[language] for path in paths], narration_path
+        )
+        audio_path = encode_aac(narration_path, narration_path.with_suffix(".m4a"))
+        if audio_path != narration_path:
+            narration_path.unlink()
+        story_bundles = [
+            build_preview_bundle(
+                documents[language], durations, story_images, audio_path, story.room
+            )
+            for story, documents, (_paths, durations), story_images in zip(
+                stories, story_documents, narrated[language], images
+            )
+        ]
+        channel_bundles[language] = combine_story_bundles(story_bundles, audio_path)
     bundle = channel_bundles["en"]
     bundle["channels"] = {
         language: channel["timeline"] for language, channel in channel_bundles.items()
@@ -81,13 +153,9 @@ def produce_stories(
         json.dumps(bundle["timeline"], ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    (assets_dir / "channel.json").write_text(
-        json.dumps(
-            {"default": "en", "channels": bundle["channels"]},
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    _write_json(assets_dir / "channel.json", {"default": "en", "channels": bundle["channels"]})
+    lap("assemble_seconds")
+    timings["total_seconds"] = round(time.monotonic() - started, 1)
+    _write_json(assets_dir / "timings.json", timings)
+    log.info("Edition produced: %s", json.dumps(timings))
     return bundle

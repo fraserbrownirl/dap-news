@@ -1,3 +1,5 @@
+import os
+import time
 from datetime import UTC, datetime, timedelta
 
 from news_channel.live.air import AirService, ChannelState
@@ -147,3 +149,42 @@ def test_existing_ready_edition_keeps_its_identity_and_is_not_rebuilt(tmp_path):
     assert state.current["bundle"]["timeline"]["headline"] == "first"
     assert queue.states()[first.id] == "airing"
     assert queue.states()[second.id] == "pending"
+
+
+def test_finished_local_editions_are_removed_after_the_grace_period(tmp_path):
+    queue = EditionQueue(tmp_path / "queue.db")
+    editions_dir = tmp_path / "editions"
+    rows = {
+        "aired-old": "aired",
+        "expired-old": "expired",
+        "aired-recent": "aired",
+        "ready-old": "ready",
+        "airing-old": "airing",
+        "current-old": "aired",
+    }
+    for arrival, (name, state_name) in enumerate(rows.items()):
+        queue.db.execute(
+            "INSERT INTO editions(id,pulse,room,observed_at,arrival,state,payload) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (name, name, "desk", NOW.isoformat(), arrival, state_name, "{}"),
+        )
+    old = time.time() - 4 * 86400
+    for name in [*rows, "unknown-old"]:
+        directory = editions_dir / name
+        directory.mkdir(parents=True)
+        (directory / "channel.json").write_text("{}")
+        if name != "aired-recent":
+            os.utime(directory, (old, old))
+    state = ChannelState()
+    state.publish(bundle("current-old"), "current-old", NOW)
+    service = AirService(queue, list, None, state, editions_dir=editions_dir)
+
+    service.prune_local()
+
+    assert sorted(path.name for path in editions_dir.iterdir()) == [
+        "aired-recent",
+        "airing-old",
+        "current-old",
+        "ready-old",
+        "unknown-old",
+    ]

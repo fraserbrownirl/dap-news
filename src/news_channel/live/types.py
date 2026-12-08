@@ -86,6 +86,36 @@ class BroadcastDocument:
         }
 
 
+def document_from_dict(data: dict) -> BroadcastDocument:
+    """Rebuild a document written by ``BroadcastDocument.to_dict``."""
+    english = data["language"] == "en"
+    beats = [
+        VisualBeat(
+            id=beat["id"],
+            sentence_start=beat["sentence_start"],
+            sentence_end=beat["sentence_end"],
+            text=beat["text"],
+            visual_brief=beat.get("visual_brief", ""),
+        )
+        if english
+        else LocalizedBeat(
+            id=beat["id"],
+            sentence_start=beat["sentence_start"],
+            sentence_end=beat["sentence_end"],
+            text=beat["text"],
+        )
+        for beat in data["beats"]
+    ]
+    return BroadcastDocument(
+        story_id=data["story_id"],
+        url=data["url"],
+        headline=data["headline"],
+        caption=data["caption"],
+        language=data["language"],
+        beats=beats,  # type: ignore[arg-type]
+    )
+
+
 def _require_str(data: dict, key: str) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value.strip():

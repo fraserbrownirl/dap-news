@@ -63,14 +63,44 @@ def request_json(worker: Worker, payload: dict, timeout: float | None = None) ->
         text = response["result"]["text"]
         try:
             data = parse_model_json(text)
-            validate_write_payload(data) if payload.get(
-                "op"
-            ) == "write" else validate_localize_payload(data)
+            if payload.get("op") == "write":
+                data = normalize_write_payload(data)
+                validate_write_payload(data)
+            else:
+                validate_localize_payload(data)
             return data
         except (ValueError, TypeError) as err:
             previous_error = str(err)
             last_error = previous_error
     raise ValueError(f"model output still invalid after one retry: {last_error}")
+
+
+def normalize_write_payload(data: dict) -> dict:
+    """Flatten beats that carry their own sentences into the flat form.
+
+    The writer returns ``beats: [{sentences: [...], visual_brief}]`` so coverage
+    and order are structural. Python derives ``sentences`` and the inclusive
+    ``sentence_start``/``sentence_end`` ranges; the flat form passes through.
+    """
+    beats = data.get("beats")
+    if "sentences" in data or not isinstance(beats, list) or not beats:
+        return data
+    sentences: list = []
+    flat = []
+    for beat in beats:
+        own = beat.get("sentences") if isinstance(beat, dict) else None
+        if not isinstance(own, list) or not own:
+            raise ValueError("each beat needs a non-empty sentences list")
+        start = len(sentences)
+        sentences.extend(own)
+        flat.append(
+            {
+                "sentence_start": start,
+                "sentence_end": len(sentences) - 1,
+                "visual_brief": beat.get("visual_brief"),
+            }
+        )
+    return {**data, "sentences": sentences, "beats": flat}
 
 
 def validate_write_payload(data: dict) -> None:

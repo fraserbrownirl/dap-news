@@ -4,7 +4,7 @@ Read [README.md](README.md) for the exact operator commands and [PRD.md](PRD.md)
 
 ## Current product and safety
 
-The working MVP is a browser-composed channel with local QVAC text, localization, speech, and beat imagery. Production currently publishes one WAV per language per edition, not HLS. Viewers use Cloudflare only; they never contact the producer.
+The working MVP is a browser-composed channel with local QVAC text, localization, speech, and beat imagery. Production currently publishes one AAC (`.m4a`) narration file per language per edition, not HLS; beat WAVs remain the timing source, and the WAV is published only if ffmpeg is missing or fails. Viewers use Cloudflare only; they never contact the producer.
 
 Production is live at `https://dap.news`. Use staging for publication and recovery tests. Never point fixture editions or smoke tests at production. Do not deploy straight to production without staging evidence.
 
@@ -14,7 +14,7 @@ Publisher tokens live in Cloudflare secrets and gitignored mode-0600 files under
 
 ## Editorial input and scheduling
 
-One complete topic-feed edition occupies one newsroom visit. Preserve every accepted item in source order and never interrupt a visit. Keep only the newest unstarted edition per pulse, select ready pulses round-robin, apply expiry before preparation and scheduling, and label replays with the original edition time.
+One complete topic-feed edition occupies one newsroom visit. Preserve every accepted item in source order and never interrupt a visit. Keep only the newest unstarted edition per pulse, select ready pulses round-robin, apply expiry before preparation and scheduling, and record the original edition time in replay descriptors. The browser never shows a replay label (owner decision, 8 December 2026).
 
 Use the configured News Pulse base URL. Read exact license wording from `/api/v1/index.json`, prefer `/api/v1/latest.json`, and fall back per topic to `/feeds/{slug}.xml` when latest JSON fails or omits a topic. Use combined RSS only when pulse and edition identity are unambiguous. Preserve raw source snapshots, canonical item identity, and original reporting links. Write `edition.json`, `source.json`, and `source-notes.json` for every prepared edition.
 
@@ -24,11 +24,11 @@ A ready edition selected for air must supply the bundle for that same edition ID
 
 ## Local QVAC production
 
-Pin `@qvac/sdk` 0.26.0 and its lockfile. The current production profiles are Qwen3.5 9B for English writing and localization, Supertonic 3 for English/Spanish/French speech, and FLUX.2 Klein for shared beat imagery. Qwen4 and OpenCode are excluded. Only the producer loads models.
+Pin `@qvac/sdk` 0.26.0 and its lockfile. The current production profiles are Qwen3.5 9B for English writing and localization, Supertonic 3 at 24 kHz for English/Spanish/French speech, and step-distilled FLUX.2 Klein 4B at 4 steps for shared beat imagery. Qwen4 and OpenCode are excluded. Only the producer loads models.
 
 Production is autonomous and uses model output as delivered. Do not add routine human review, transcription checks, model judging, back-translation, semantic quality control, or image-quality models. Handle malformed protocol responses and technically unusable files only. Mock speech and other legacy speech engines are not production fallbacks.
 
-Chunk only at final English sentence boundaries. Python derives deterministic beat IDs and localization retains them. Generate narration from localized text and derive per-language timings from decoded samples without silence padding. Image failure uses a room still. An African language requires both a configured TranslatePsy pair and a working QVAC speech profile before it becomes selectable.
+Chunk only at final English sentence boundaries. The writer returns one or two beats that carry their own sentences; Python flattens them, derives sentence ranges and deterministic beat IDs, and localization retains them. Visual briefs describe wordless scenes: no headlines, captions, labels, signs, maps, charts, or split panels. Generate narration from localized text and derive per-language timings from decoded samples without silence padding. Image failure uses a room still. Load each model family once per edition (text, then speech by language, then images). Name media files by content digest and checkpoint story text so an interrupted edition resumes without repeating finished model work; write files atomically. An African language requires both a configured TranslatePsy pair and a working QVAC speech profile before it becomes selectable.
 
 Worker requests use one JSON object per line, response IDs, configurable deadlines, and clean child-process teardown. Preserve real-model smoke commands separately from CI doubles.
 
@@ -36,7 +36,7 @@ Worker requests use one JSON object per line, response IDs, configurable deadlin
 
 The current browser player uses real HTML text, cached images, and range-capable narration audio. Audio time drives text and images. Language switching preflights the target, maps beat ID and within-beat fraction, preserves the shared image, and restores the previous language on failure. Deliberate pause freezes presentation; resume rejoins the current channel position.
 
-Poll lightweight status, not the full multilingual descriptor. Fetch the full descriptor only when the generation changes or media needs recovery. Keep the deployed player in `cloudflare/assets/` identical to the loopback player in `src/news_channel/live/player/`; the synchronization command and tests are in README.
+Poll lightweight status (about every 30 s with jitter, plus just after `next.in` and when the edition loops), not the full multilingual descriptor. Load a new generation's immutable descriptor from `/api/channel?generation=<id>` (served from R2); ask the coordinator for its full descriptor only for media recovery. Status reads must never write coordinator storage. Keep the deployed player in `cloudflare/assets/` identical to the loopback player in `src/news_channel/live/player/`; the synchronization command and tests are in README.
 
 Publish immutable bytes before descriptors. Verify public media with a cache-busted HEAD and expected byte size, include SHA-256 hashes, and submit complete authenticated generations only. Reused generation IDs must be idempotent for identical content and rejected for different content. Failed preparation or publication preserves the current public generation. Keep outer Worker and Durable Object versions compatible during deferred updates; use the documented one-off immediate mode only when a correctness update cannot wait.
 
@@ -55,6 +55,6 @@ npm test
 npm run test:syntax
 ```
 
-Run real-model and staging-dependent checks separately and report their exact evidence. Browser acceptance covers muted entry, language success and failure, replay provenance, image rotation, pause/live resume, reconnection, and generation handoff. Staging publication also checks byte ranges, descriptor persistence, and coordinator recovery. Do not describe an unrun load test or real-model case as passing.
+Run real-model and staging-dependent checks separately and report their exact evidence. Browser acceptance covers muted entry, language success and failure, no visible replay label, next-newsroom header, image rotation, pause/live resume, reconnection, and generation handoff. Staging publication also checks byte ranges, descriptor persistence, and coordinator recovery. Do not describe an unrun load test or real-model case as passing.
 
 Leave a clean, reviewable Git diff. Update README, PRD status, and this guide whenever behavior, commands, architecture, or operational invariants change. Report production actions and any remaining target work explicitly.

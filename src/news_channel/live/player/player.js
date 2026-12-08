@@ -19,6 +19,8 @@
   let pollFailures = 0;
   let pollTimer = null;
   let polling = false;
+  let metricsGeneration;
+  let nextEdition = null;
 
   function fail(message, reconnecting = false) {
     connectionError = reconnecting;
@@ -60,21 +62,104 @@
     return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
   }
 
-  function editionLabel() {
-    if (!channelData) return "Preparing";
-    if (!channelData.editionAt) return channelData.replay ? "Replay" : "Live";
-    const moment = new Date(channelData.editionAt);
-    const suffix = Number.isNaN(moment.getTime()) ? "" : ` · ${moment.toLocaleString()}`;
-    return `${channelData.replay ? "Replay" : "Live"}${suffix}`;
+  function roomTitle(room) {
+    const name = room || "desk";
+    return `${name.charAt(0).toUpperCase()}${name.slice(1)}`;
   }
 
-  function updateAirState() {
-    el("airState").textContent = editionLabel();
-    el("airState").dataset.replay = String(Boolean(channelData?.replay));
+  function setNext(next) {
+    nextEdition = next?.room
+      ? { room: next.room, deadline: performance.now() + Math.max(0, Number(next.in) || 0) * 1000 }
+      : null;
+    renderNextUp();
+  }
+
+  function renderNextUp() {
+    const panel = el("nextUp");
+    if (!nextEdition) {
+      panel.hidden = true;
+      return;
+    }
+    const seconds = Math.max(0, (nextEdition.deadline - performance.now()) / 1000);
+    const minutes = Math.ceil(seconds / 60);
+    const unit = screen.classList.contains("phone") ? "min" : minutes === 1 ? "minute" : "minutes";
+    const when = seconds < 60 ? "in under a minute" : `in ${minutes} ${unit}`;
+    if (el("nextUpRoom").textContent !== roomTitle(nextEdition.room)) el("nextUpRoom").textContent = roomTitle(nextEdition.room);
+    if (el("nextUpIn").textContent !== when) el("nextUpIn").textContent = when;
+    panel.hidden = false;
+  }
+
+  function postLink(url) {
+    let parsed;
+    try { parsed = new URL(url); } catch { return { href: url, newTab: true, x: false }; }
+    const host = parsed.hostname.replace(/^(www|mobile)\./, "");
+    if (host !== "x.com" && host !== "twitter.com") return { href: url, newTab: true, x: false };
+    const path = `${parsed.pathname}${parsed.search}`;
+    const web = `https://x.com${path}`;
+    const agent = navigator.userAgent || "";
+    // Android: Chrome's intent URL opens the X app, falling back to the web post when it is not installed.
+    if (/Android/i.test(agent)) {
+      return {
+        href: `intent://x.com${path}#Intent;scheme=https;package=com.twitter.android;S.browser_fallback_url=${encodeURIComponent(web)};end`,
+        newTab: false,
+        x: true,
+      };
+    }
+    // iOS: a same-tab tap on an x.com universal link hands off to the X app; new tabs tend to stay in Safari.
+    if (/iPhone|iPad|iPod/.test(agent) || (/Macintosh/.test(agent) && navigator.maxTouchPoints > 1)) {
+      return { href: web, newTab: false, x: true };
+    }
+    return { href: web, newTab: true, x: true };
+  }
+
+  function reducedMotion() {
+    return matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+
+  function settlePlate() {
+    el("plate").classList.remove("entering");
+  }
+
+  function showImage(src, caption) {
+    const plate = el("plate");
+    plate.alt = caption || "";
+    const previous = plate.getAttribute("src");
+    if (previous === src) return;
+    if (previous && !reducedMotion()) {
+      el("platePrev").src = previous;
+      plate.classList.add("entering");
+    }
+    plate.src = src;
+  }
+
+  function wordCount(text) {
+    return (String(text || "").match(/\S+/g) || []).length;
+  }
+
+  function updateMetrics(data) {
+    if (!data?.channels || data.generation === metricsGeneration) return;
+    metricsGeneration = data.generation;
+    const languages = Object.keys(data.channels);
+    const source = data.channels[data.default] ? data.default : languages[0];
+    const images = new Set();
+    let voiced = 0;
+    let translated = 0;
+    for (const language of languages) {
+      for (const beat of data.channels[language].beats || []) {
+        const words = wordCount(beat.text);
+        voiced += words;
+        if (language !== source) translated += words;
+        if (beat.image) images.add(beat.image);
+      }
+    }
+    el("metricVoiced").textContent = voiced.toLocaleString();
+    el("metricTranslated").textContent = translated.toLocaleString();
+    el("metricImages").textContent = images.size.toLocaleString();
   }
 
   function updateControls() {
-    el("play").textContent = audio.paused ? "Play" : "Pause";
+    el("play").querySelector("use").setAttribute("href", audio.paused ? "#dap-play" : "#dap-pause");
+    el("play").title = audio.paused ? "Play" : "Pause";
     el("play").setAttribute("aria-label", audio.paused ? "Play narration" : "Pause narration");
     el("sound").dataset.muted = String(audio.muted);
     el("sound").querySelector("use").setAttribute("href", audio.muted ? "#dap-muted" : "#dap-sound");
@@ -118,10 +203,21 @@
     const storyId = story.story_id || timeline.story_id;
     if (storyId !== currentStory) {
       currentStory = storyId;
-      el("room").textContent = `${story.room || "desk"} newsroom`;
+      el("roomName").textContent = roomTitle(story.room);
       el("headline").textContent = story.headline;
-      el("source").href = story.url;
-      el("byline").textContent = byline(story.url);
+      const head = el("headline").parentElement;
+      head.classList.remove("arrive");
+      void head.offsetWidth;
+      head.classList.add("arrive");
+      const link = postLink(story.url);
+      const handle = byline(story.url);
+      el("source").href = link.href;
+      if (link.newTab) el("source").target = "_blank";
+      else el("source").removeAttribute("target");
+      el("source").setAttribute("aria-label", `Open the original post by ${handle}`);
+      el("source").title = `Open the original post by ${handle}`;
+      el("byline").textContent = handle;
+      el("source").querySelector("use").setAttribute("href", link.x ? "#dap-x" : "#dap-source");
       el("storyText").textContent = timeline.beats
         .filter((item) => (item.story?.story_id || timeline.story_id) === storyId)
         .map((item) => item.text)
@@ -130,7 +226,7 @@
     if (currentBeat && blocks[currentBeat]) blocks[currentBeat].classList.remove("active");
     if (currentBeat !== beat.id) {
       currentBeat = beat.id;
-      if (el("plate").getAttribute("src") !== beat.image) el("plate").src = beat.image;
+      showImage(beat.image, story.caption);
       const next = timeline.beats[timeline.beats.indexOf(beat) + 1];
       if (next) {
         const preload = new Image();
@@ -145,8 +241,7 @@
       ? blocks[nextBeat.id].offsetTop - block.offsetTop
       : Math.min(80, block.offsetHeight);
     const target = block.offsetTop + distance * fraction;
-    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const y = el("reader").clientHeight * 0.4 - (reduced ? block.offsetTop : target);
+    const y = el("reader").clientHeight * 0.4 - (reducedMotion() ? block.offsetTop : target);
     el("track").style.transform = `translateY(${y}px)`;
 
     const stories = timeline.stories || [story];
@@ -154,18 +249,17 @@
     const currentEnd = story.end || timeline.duration;
     const remaining = (nextStory?.start || timeline.duration) - time;
     el("remaining").textContent = formatTime(remaining);
-    el("nextRoom").textContent = nextStory
-      ? nextStory.room !== story.room
-        ? `${nextStory.room} newsroom next in`
-        : "Next report in"
-      : channelData?.replay ? "Replay begins in" : "Edition ends in";
+    const upcomingRoom = nextStory ? nextStory.room : nextEdition?.room;
+    el("nextRoom").textContent = upcomingRoom && upcomingRoom !== story.room
+      ? `${roomTitle(upcomingRoom)} newsroom next in`
+      : "Next report in";
     const storyStart = story.start || 0;
     el("rail").style.setProperty(
       "--progress",
       Math.max(0, Math.min(1, (time - storyStart) / Math.max(0.001, currentEnd - storyStart))),
     );
     el("rail").classList.toggle("soon", remaining <= 5);
-    updateAirState();
+    renderNextUp();
   }
 
   function positionInLanguage(language) {
@@ -223,6 +317,7 @@
       if (token !== loadToken) return false;
 
       channelData = data;
+      setNext(data.next);
       currentLanguage = language;
       currentGeneration = data.generation || "preview";
       timeline = target;
@@ -232,9 +327,9 @@
       });
       try { localStorage.setItem("dap:language", language); } catch {}
       updateLanguageMenu(data.channels);
+      updateMetrics(data);
       buildReader();
-      updateAirState();
-      await loadMetadata(audio, target.beats[0].audio, position);
+        await loadMetadata(audio, target.beats[0].audio, position);
       if (token !== loadToken) return false;
       if (playIntent) {
         try {
@@ -275,8 +370,7 @@
         needsRecovery = true;
       }
       fail(`Could not load ${labels[language] || language}. ${error.message}`);
-      updateAirState();
-      updateControls();
+        updateControls();
       sync();
       return false;
     }
@@ -290,39 +384,68 @@
     return data;
   }
 
-  function schedulePoll(delay = 2000) {
+  // A published generation never changes, so its descriptor is fetched once,
+  // cacheably, from R2; the coordinator only answers the small status poll.
+  async function withDescriptor(status) {
+    if (!status.languages?.length) return { ...status, channels: {} };
+    const response = await fetch(`/api/channel?generation=${encodeURIComponent(status.generation)}`);
+    if (!response.ok) throw new Error(`Channel descriptor returned ${response.status}`);
+    const descriptor = await response.json();
+    if (!descriptor.channels) throw new Error("Channel descriptor is missing languages");
+    return { ...status, channels: descriptor.channels, default: descriptor.default || status.default };
+  }
+
+  async function loadChannel() {
+    return withDescriptor(await fetchChannel(true));
+  }
+
+  // Status only reveals a new generation or the next edition, and handoffs are
+  // announced ahead in `next.in`, so a slow, jittered poll is enough; extra
+  // polls land just after a scheduled handoff and when the edition loops.
+  const POLL_MS = 30000;
+  const spread = (ms) => Math.round(ms * (0.8 + Math.random() * 0.4));
+  const soon = () => 500 + Math.round(Math.random() * 2500);
+
+  function schedulePoll(delay = spread(POLL_MS)) {
     clearTimeout(pollTimer);
     pollTimer = setTimeout(poll, delay);
   }
 
   async function poll() {
     if (polling) return;
+    if (document.hidden && audio.paused && !needsRecovery) {
+      schedulePoll();
+      return;
+    }
     polling = true;
+    let delay = spread(POLL_MS);
     try {
       const status = await fetchChannel(true);
       pollFailures = 0;
-      if (status.generation !== currentGeneration || needsRecovery) {
-        const data = await fetchChannel();
+      setNext(status.next);
+      if (status.next) delay = Math.min(delay, status.next.in * 1000 + soon());
+      if (needsRecovery || status.generation !== currentGeneration) {
+        // Recovery asks the coordinator for the authoritative (possibly emergency) media.
+        const data = needsRecovery ? await fetchChannel() : await withDescriptor(status);
         const language = data.channels[currentLanguage] ? currentLanguage : data.default || "en";
         await selectLanguage(language, data.position || 0, data);
       } else if (channelData) {
         channelData = { ...channelData, ...status, channels: channelData.channels };
-        updateAirState();
-      }
+          }
       if (connectionError) clearError();
     } catch (error) {
       pollFailures += 1;
       fail(`Channel connection interrupted. Reconnecting… ${error.message}`, true);
     } finally {
       polling = false;
-      schedulePoll(Math.min(30000, 2000 * (2 ** Math.min(pollFailures, 4))));
+      schedulePoll(pollFailures ? Math.min(30000, 2000 * (2 ** Math.min(pollFailures, 4))) : delay);
     }
   }
 
   async function resumeLive() {
     playIntent = true;
     try {
-      const data = await fetchChannel();
+      const data = await loadChannel();
       if (!Object.keys(data.channels || {}).length) {
         el("nextRoom").textContent = "Preparing the first edition…";
         el("remaining").textContent = "—";
@@ -339,8 +462,12 @@
     const position = positionInLanguage(language);
     const button = el("langBtn");
     button.disabled = true;
+    const keyboard = el("langMenu").contains(document.activeElement);
     closeMenu();
-    try { await selectLanguage(language, position); } finally { button.disabled = false; }
+    try { await selectLanguage(language, position); } finally {
+      button.disabled = false;
+      if (keyboard) button.focus();
+    }
   }
 
   el("play").addEventListener("click", () => {
@@ -361,10 +488,10 @@
     schedulePoll(0);
   });
   audio.addEventListener("ended", () => {
-    if (channelData) channelData.replay = true;
-    updateAirState();
+    // The edition boundary is when a pending edition takes over.
+    schedulePoll(soon());
     audio.currentTime = 0;
-    if (playIntent) audio.play().catch(() => fail("Press Play to continue the replay."));
+    if (playIntent) audio.play().catch(() => fail("Press Play to continue."));
   });
 
   el("sound").addEventListener("click", () => {
@@ -377,21 +504,56 @@
     updateControls();
   });
 
-  function closeMenu() {
+  function menuOptions() {
+    return [...document.querySelectorAll("#langMenu [data-value]")].filter((option) => !option.hidden);
+  }
+
+  function closeMenu(restoreFocus = false) {
+    const wasOpen = !el("langMenu").hidden;
     el("langMenu").hidden = true;
     el("langBtn").setAttribute("aria-expanded", "false");
     screen.classList.remove("langopen");
+    if (wasOpen && restoreFocus) el("langBtn").focus();
   }
-  el("langBtn").addEventListener("click", () => {
-    const opening = el("langMenu").hidden;
-    el("langMenu").hidden = !opening;
-    el("langBtn").setAttribute("aria-expanded", String(opening));
-    screen.classList.toggle("langopen", opening);
+
+  function openMenu(focusOption = false) {
+    el("langMenu").hidden = false;
+    el("langBtn").setAttribute("aria-expanded", "true");
+    screen.classList.add("langopen");
+    if (!focusOption) return;
+    const options = menuOptions();
+    (options.find((option) => option.getAttribute("aria-selected") === "true") || options[0])?.focus();
+  }
+
+  el("langBtn").addEventListener("click", (event) => {
+    if (el("langMenu").hidden) openMenu(event.detail === 0);
+    else closeMenu();
+  });
+  el("langBtn").addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    openMenu(true);
+  });
+  el("langMenu").addEventListener("keydown", (event) => {
+    const options = menuOptions();
+    const index = options.indexOf(document.activeElement);
+    const moves = { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: options.length - 1 };
+    if (event.key in moves) {
+      event.preventDefault();
+      options[(moves[event.key] + options.length) % options.length]?.focus();
+    } else if ((event.key === "Enter" || event.key === " ") && index >= 0) {
+      event.preventDefault();
+      chooseLanguage(options[index].dataset.value);
+    } else if (event.key === "Tab") {
+      closeMenu();
+    }
   });
   document.querySelectorAll("#langMenu [data-value]").forEach((option) => {
     option.addEventListener("click", () => chooseLanguage(option.dataset.value));
   });
-  document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMenu(); });
+  el("plate").addEventListener("load", () => requestAnimationFrame(settlePlate));
+  el("plate").addEventListener("error", settlePlate);
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMenu(true); });
   document.addEventListener("click", (event) => {
     if (!event.target.closest(".languages")) closeMenu();
   });
@@ -408,14 +570,13 @@
     sync();
     requestAnimationFrame(frame);
   });
-  fetchChannel().then(async (data) => {
+  loadChannel().then(async (data) => {
     if (!Object.keys(data.channels || {}).length) {
       channelData = data;
       currentGeneration = data.generation || "none";
       el("nextRoom").textContent = "Preparing the first edition…";
       el("remaining").textContent = "—";
-      updateAirState();
-      return;
+        return;
     }
     channelData = data;
     updateLanguageMenu(data.channels);

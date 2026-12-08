@@ -16,6 +16,13 @@ class PublishError(RuntimeError):
     pass
 
 
+def media_type(name: str) -> str:
+    # Python guesses audio/mp4a-latm for .m4a; browsers expect audio/mp4.
+    if name.lower().endswith(".m4a"):
+        return "audio/mp4"
+    return mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+
 class CloudflarePublisher:
     def __init__(
         self,
@@ -116,7 +123,7 @@ class CloudflarePublisher:
                 raise PublishError(f"missing edition media: {path}")
             filename = Path(media_url).name
             key = f"editions/{generation}/{filename}"
-            content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            content_type = media_type(path.name)
             uploaded = self._upload(key, path.read_bytes(), content_type)
             replacements[media_url] = uploaded["url"]
             assets.append(uploaded)

@@ -210,6 +210,7 @@ def run_air(args, config) -> int:
         state,
         poll_interval=args.poll_interval,
         freshness_sec=args.freshness_sec,
+        editions_dir=output / "editions",
     )
     serve_channel(service, host=args.host, port=args.port)
     return 0

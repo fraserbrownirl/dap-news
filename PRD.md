@@ -1,6 +1,6 @@
 # Alice’s News — V1 Product and Implementation Requirements
 
-> **Status, 8 December 2026:** this is the target contract, not an implementation-complete claim. The live MVP already uses complete editions, persistent round-robin scheduling, local QVAC text/speech/FLUX imagery, multilingual WAV playback, replay provenance, and Cloudflare Worker/Durable Object/R2 publication. Audio-only HLS, moving playlists, hls.js, and their sequence counters remain unimplemented targets. Full-screen was deliberately removed in the accepted UI handoff. The production operator currently overrides the two-hour freshness default to 24 hours because of source-edition age. Use README for exact current commands and verification evidence.
+> **Status, 8 December 2026:** this is the target contract, not an implementation-complete claim. The live MVP already uses complete editions, persistent round-robin scheduling, local QVAC text/speech/FLUX imagery, multilingual AAC playback (one `.m4a` per language), replay provenance in descriptors (the browser deliberately shows no replay label, by owner decision on 8 December 2026), and Cloudflare Worker/Durable Object/R2 publication. Audio-only HLS, moving playlists, hls.js, and their sequence counters remain unimplemented targets. Full-screen was deliberately removed in the accepted UI handoff. The production operator currently overrides the two-hour freshness default to 24 hours because of source-edition age. Since 8 December 2026 the writer returns one or two beats per story with wordless visual briefs, narration is 24 kHz, FLUX.2 Klein runs at its distilled 4 steps, editions resume from content-named media and text checkpoints, and viewers poll status about every 30 seconds with descriptors served from R2. Use README for exact current commands and verification evidence.
 
 ## 1. Product
 
@@ -102,7 +102,7 @@ The producer applies this rule and submits at most one next candidate to Cloudfl
 
 Default freshness limit: two hours from source `editionAt`, or persisted first-observed time when undated. Check expiry before preparation and before scheduling. Expire an unstarted edition as a whole. An airing edition always finishes.
 
-If no fresh edition is ready, schedule a retained edition as a replay. Its metadata and browser presentation must show `Replay` and the original edition time. Replays may reference the original immutable assets again; do not copy media solely to create a new airing.
+If no fresh edition is ready, schedule a retained edition as a replay. Its metadata must record the original edition time. (Status: the browser deliberately does not show a replay label.) Replays may reference the original immutable assets again; do not copy media solely to create a new airing.
 
 ## 5. Local QVAC production
 
@@ -178,7 +178,7 @@ The feed item is the story boundary. Do not mechanically split source text by to
 }
 ```
 
-Sentence ranges are inclusive, zero-based, contiguous, and cover the story exactly once. Python assigns a deterministic beat ID if the model omits one; localized output always uses that assigned ID.
+The model itself returns beats that carry their own sentences (`{"beats": [{"sentences": [...], "visual_brief": "..."}]}`), so coverage and order are structural; Python flattens that into the form above. Sentence ranges are inclusive, zero-based, contiguous, and cover the story exactly once. Python assigns a deterministic beat ID if the model omits one; localized output always uses that assigned ID.
 
 Chunking rules:
 

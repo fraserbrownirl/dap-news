@@ -1,11 +1,17 @@
+import shutil
+import subprocess
 import wave
 from pathlib import Path
 
 import pytest
 
 from news_channel.live.broadcast import (
+    IMAGE_STEPS,
+    IMAGE_STYLE,
     build_preview_bundle,
+    encode_aac,
     generate_images,
+    image_seed,
     narrate_beats,
 )
 from news_channel.live.types import BroadcastDocument, VisualBeat
@@ -85,14 +91,16 @@ class FakeMedia:
         raise AssertionError(op)
 
 
-def test_narration_measures_beats_and_packages_one_continuous_wav(tmp_path):
+def test_narration_measures_decoded_samples_and_reuses_identical_text(tmp_path):
     media = FakeMedia()
-    _paths, durations, narration = narrate_beats(media, document(), tmp_path)
+    paths, durations = narrate_beats(media, document(), tmp_path)
     assert durations == [1.0, 0.5]
-    assert narration.is_file()
-    with wave.open(str(narration), "rb") as wav_file:
-        assert wav_file.getnframes() == 36000
-    assert media.requests[-1] == {"op": "release", "family": "speech"}
+    assert all(path.is_file() for path in paths)
+    assert [r["op"] for r in media.requests] == ["speak", "speak"]
+
+    again = FakeMedia()
+    assert narrate_beats(again, document(), tmp_path) == (paths, durations)
+    assert again.requests == []  # same text, same files: nothing is re-spoken
 
 
 def test_image_failure_uses_still_and_bundle_shares_continuous_audio(tmp_path):
@@ -100,9 +108,17 @@ def test_image_failure_uses_still_and_bundle_shares_continuous_audio(tmp_path):
     fallback = tmp_path / "technology.jpg"
     fallback.write_bytes(b"jpeg")
     images = generate_images(media, document(), tmp_path, fallback)
-    assert images[0].name == "robotics-04-b0.png"
+    assert images[0].name.startswith("robotics-04-b0-") and images[0].suffix == ".png"
     assert images[1] == fallback
-    assert media.requests[-1] == {"op": "release", "family": "image"}
+    plates = [r for r in media.requests if r["op"] == "plate"]
+    assert [r["steps"] for r in plates] == [IMAGE_STEPS, IMAGE_STEPS]
+    assert plates[0]["prompt"] == f"First illustration\n{IMAGE_STYLE}"
+    assert [r["seed"] for r in plates] == [image_seed("robotics-04-b0"), image_seed("robotics-04-b1")]
+    assert plates[0]["seed"] != plates[1]["seed"]
+
+    retry = FakeMedia()
+    assert generate_images(retry, document(), tmp_path, fallback)[0] == images[0]
+    assert [r["op"] for r in retry.requests] == ["plate"]  # only the fallback beat is retried
 
     narration = tmp_path / "robotics-04-en-narration.wav"
     write_wav(narration, 36000)
@@ -143,28 +159,110 @@ def test_combines_stories_into_one_uninterrupted_channel(tmp_path):
     assert all(beat["audio"] == "media/channel.wav" for beat in timeline["beats"])
 
 
-def test_multilingual_story_preserves_natural_speech_and_shared_images(tmp_path):
-    from dataclasses import replace
-
-    from news_channel.live.broadcast import build_multilingual_story
+def run_producer(tmp_path, text, media):
+    from news_channel.live.producer import produce_stories
     from news_channel.live.types import Story
 
-    media = FakeMedia()
-    english = document()
-    documents = {
-        "en": english,
-        "es": replace(english, language="es"),
-        "fr": replace(english, language="fr"),
-    }
-    story = Story("robotics-04", "Robot", "Summary", "https://example.test/original")
-    fallback = tmp_path / "technology.jpg"
-    fallback.write_bytes(b"jpeg")
-    bundles = build_multilingual_story(media, documents, story, tmp_path, fallback)
-    assert bundles["en"]["timeline"]["duration"] == pytest.approx(1.5)
-    assert bundles["es"]["timeline"]["duration"] == pytest.approx(1.7)
-    assert bundles["fr"]["timeline"]["duration"] == pytest.approx(1.3)
-    assert bundles["en"]["timeline"]["beats"][1]["start"] == 1.0
-    assert bundles["es"]["timeline"]["beats"][1]["start"] == 1.2
-    assert bundles["fr"]["timeline"]["beats"][1]["start"] == 0.8
-    assert len({bundle["timeline"]["beats"][0]["image"] for bundle in bundles.values()}) == 1
-    assert len({bundle["timeline"]["beats"][0]["audio"] for bundle in bundles.values()}) == 3
+    story = Story("robotics-04", "Robot", "Summary", "https://example.test/original", room="technology")
+    return produce_stories(
+        [story], tmp_path, ["en", "es", "fr"], text_worker=text, media_worker=media
+    )
+
+
+def text_worker():
+    import json
+
+    from tests.fakes import FakeWorker, localize_json_response
+
+    write = json.dumps(
+        {
+            "headline": "Warehouse robot trial",
+            "caption": "Robot trial",
+            "beats": [
+                {"sentences": ["First point."], "visual_brief": "A robot lifts a crate"},
+                {"sentences": ["Second point."], "visual_brief": "Workers watch the robot"},
+            ],
+        }
+    )
+    localized = localize_json_response(texts=["Uno.", "Dos."])
+    return FakeWorker({"write": [write], "localize": [localized, localized]})
+
+
+class StartableMedia(FakeMedia):
+    def start(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def test_edition_loads_each_model_family_once_and_shares_images(tmp_path):
+    media = StartableMedia()
+    bundle = run_producer(tmp_path, text_worker(), media)
+    channels = bundle["channels"]
+    assert channels["en"]["duration"] == pytest.approx(1.5)
+    assert channels["es"]["duration"] == pytest.approx(1.7)
+    assert channels["fr"]["duration"] == pytest.approx(1.3)
+    assert channels["es"]["beats"][1]["start"] == pytest.approx(1.2)
+    assert len({channel["beats"][0]["image"] for channel in channels.values()}) == 1
+    assert len({channel["beats"][0]["audio"] for channel in channels.values()}) == 3
+
+    ops = [(r["op"], r.get("language") or r.get("family")) for r in media.requests]
+    speech = [language for op, language in ops if op == "speak"]
+    assert speech == ["en", "en", "es", "es", "fr", "fr"]  # one speech model per language
+    assert ops.count(("release", "speech")) == 1 and ops.count(("release", "image")) == 1
+    assert ops.index(("release", "speech")) < ops.index(("plate", None))
+    timings = __import__("json").loads((tmp_path / "timings.json").read_text())
+    assert timings["images"] == 2 and timings["image_fallbacks"] == 0
+    assert not list(tmp_path.glob("*shared.wav"))
+    if shutil.which("ffmpeg"):  # viewers get AAC; the joined WAV is not kept
+        assert all(c["beats"][0]["audio"].endswith(".m4a") for c in channels.values())
+        assert not list(tmp_path.glob("channel-*-narration.wav"))
+
+
+def test_interrupted_edition_resumes_without_repeating_model_work(tmp_path):
+    first = run_producer(tmp_path, text_worker(), StartableMedia())
+    from tests.fakes import FakeWorker
+
+    idle_text = FakeWorker({})
+    idle_media = StartableMedia()
+    second = run_producer(tmp_path, idle_text, idle_media)
+    assert idle_text.requests == []
+    assert [r["op"] for r in idle_media.requests] == ["release", "release"]
+    assert second["channels"] == first["channels"]
+
+
+@pytest.mark.skipif(
+    not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="ffmpeg not installed"
+)
+def test_aac_copy_is_smaller_and_keeps_the_wav_duration(tmp_path):
+    source = tmp_path / "channel-en-narration.wav"
+    write_wav(source, 24000 * 3 + 123)
+    encoded = encode_aac(source, source.with_suffix(".m4a"))
+    assert encoded == source.with_suffix(".m4a")
+    assert encoded.stat().st_size < source.stat().st_size
+    assert not list(tmp_path.glob("*.part"))
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", encoded],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert float(probe.stdout) == pytest.approx(3 + 123 / 24000, abs=0.001)
+
+
+def test_aac_failure_publishes_the_wav(tmp_path, monkeypatch):
+    from news_channel.live import broadcast
+
+    source = tmp_path / "channel-en-narration.wav"
+    write_wav(source, 2400)
+    monkeypatch.setattr(broadcast.shutil, "which", lambda name: None)
+    assert encode_aac(source, source.with_suffix(".m4a")) == source
+
+    def fail(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, "ffmpeg")
+
+    monkeypatch.setattr(broadcast.shutil, "which", lambda name: "/bin/ffmpeg")
+    monkeypatch.setattr(broadcast.subprocess, "run", fail)
+    assert encode_aac(source, source.with_suffix(".m4a")) == source
+    assert sorted(path.name for path in tmp_path.iterdir()) == [source.name]

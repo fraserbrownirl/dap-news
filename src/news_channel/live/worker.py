@@ -64,7 +64,12 @@ class QvacWorker:
             bufsize=1,
             env=env,
         )
-        self._reader = threading.Thread(target=self._read_loop, args=(self._proc,), daemon=True)
+        # Each child gets its own queue: a killed child's closing sentinel must
+        # never be read as the reply to a request sent to its replacement.
+        self._responses = queue.Queue()
+        self._reader = threading.Thread(
+            target=self._read_loop, args=(self._proc, self._responses), daemon=True
+        )
         self._reader.start()
 
     def close(self) -> None:
@@ -99,6 +104,7 @@ class QvacWorker:
             request_id = f"req-{self._next_id}"
             message = {"id": request_id, **payload}
             proc = self._proc
+            responses = self._responses
             assert proc is not None and proc.stdin is not None
             try:
                 proc.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
@@ -109,7 +115,7 @@ class QvacWorker:
 
         deadline = timeout if timeout is not None else self._timeout
         try:
-            line = self._responses.get(timeout=deadline)
+            line = responses.get(timeout=deadline)
         except queue.Empty as err:
             self._kill(proc)
             raise WorkerError(f"worker timed out after {deadline:.0f}s") from err
@@ -140,14 +146,15 @@ class QvacWorker:
 
     # -- internals ---------------------------------------------------------
 
-    def _read_loop(self, proc: subprocess.Popen) -> None:
+    @staticmethod
+    def _read_loop(proc: subprocess.Popen, responses: queue.Queue) -> None:
         try:
             for line in proc.stdout:  # type: ignore[union-attr]
-                self._responses.put(line)
+                responses.put(line)
         except (OSError, ValueError):
             pass
         finally:
-            self._responses.put(None)  # sentinel: worker stdout closed
+            responses.put(None)  # sentinel: worker stdout closed
 
     @staticmethod
     def _kill(proc: subprocess.Popen) -> None:

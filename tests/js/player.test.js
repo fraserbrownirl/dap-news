@@ -108,18 +108,29 @@ async function boot() {
   };
 }
 
-test('entry shows replay provenance and polls lightweight status', async () => {
+test('entry hides replay state and polls lightweight status', async () => {
   const app = await boot();
   const { document } = app.window;
   assert.equal(document.getElementById('langLabel').textContent, 'English');
   assert.equal(document.getElementById('headline').textContent, 'English headline');
   assert.equal(document.getElementById('audio').paused, false);
-  assert.match(document.getElementById('airState').textContent, /^Replay · /);
-  assert.deepEqual(app.requests, ['/api/channel']);
+  assert.equal(document.getElementById('airState'), null);
+  assert.doesNotMatch(document.body.textContent, /replay/i);
+  assert.equal(document.getElementById('nextUp').hidden, true);
+  const source = document.getElementById('source');
+  assert.equal(source.getAttribute('href'), 'https://x.com/source/status/1');
+  assert.equal(source.target, '_blank');
+  assert.equal(document.getElementById('byline').textContent, '@source');
+  assert.equal(document.getElementById('metricVoiced').textContent, '8');
+  assert.equal(document.getElementById('metricTranslated').textContent, '4');
+  assert.equal(document.getElementById('metricImages').textContent, '2');
+  assert.deepEqual(app.requests, ['/api/channel?view=status', '/api/channel?generation=generation-1']);
+  const delay = app.timers.at(-1).delay;
+  assert.ok(delay >= 24000 && delay <= 36000, `status poll every ~30s, got ${delay}`);
 
   await app.timers.at(-1).callback();
   await settle();
-  assert.deepEqual(app.requests, ['/api/channel', '/api/channel?view=status']);
+  assert.deepEqual(app.requests.slice(2), ['/api/channel?view=status']);
   assert.equal(document.getElementById('error').hidden, true);
 });
 
@@ -140,6 +151,26 @@ test('language switching preserves beat fraction and shared image', async () => 
   assert.equal(document.getElementById('plate').src, image);
 });
 
+test('keyboard opens the language menu, selects a language, and returns focus', async () => {
+  const app = await boot();
+  const { document, KeyboardEvent } = app.window;
+  const button = document.getElementById('langBtn');
+  const menu = document.getElementById('langMenu');
+  assert.equal(document.getElementById('room').textContent, 'Newsroom: Technology');
+  button.focus();
+  button.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  assert.equal(menu.hidden, false);
+  assert.equal(document.activeElement.id, 'lang-en');
+  menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  assert.equal(document.activeElement.id, 'lang-es');
+  menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await settle();
+
+  assert.equal(document.getElementById('langLabel').textContent, 'Español');
+  assert.equal(menu.hidden, true);
+  assert.equal(document.activeElement, button);
+});
+
 test('failed target language restores the preceding narration and announces the error', async () => {
   const app = await boot();
   const { document } = app.window;
@@ -157,6 +188,21 @@ test('failed target language restores the preceding narration and announces the 
   assert.equal(document.querySelector('#lang-en').getAttribute('aria-selected'), 'true');
 });
 
+test('the header names the next scheduled newsroom and when it airs', async () => {
+  const app = await boot();
+  const { document } = app.window;
+  app.setData({ ...app.data(), next: { room: 'planet', pulse: 'climate', in: 600 } });
+  await app.timers.at(-1).callback();
+  await settle();
+
+  assert.equal(document.getElementById('nextUp').hidden, false);
+  assert.equal(document.getElementById('nextUp').textContent, 'Next up Planet in 10 minutes');
+  app.setData({ ...app.data(), next: null });
+  await app.timers.at(-1).callback();
+  await settle();
+  assert.equal(document.getElementById('nextUp').hidden, true);
+});
+
 test('a generation change fetches its descriptor once', async () => {
   const app = await boot();
   const next = channel('generation-2');
@@ -166,7 +212,7 @@ test('a generation change fetches its descriptor once', async () => {
   await app.timers.at(-1).callback();
   await settle();
 
-  assert.deepEqual(app.requests, ['/api/channel', '/api/channel?view=status', '/api/channel']);
+  assert.deepEqual(app.requests.slice(2), ['/api/channel?view=status', '/api/channel?generation=generation-2']);
   assert.equal(app.window.document.getElementById('headline').textContent, 'New generation');
 });
 
@@ -176,6 +222,8 @@ test('pause is deliberate and resume rejoins the current live position', async (
   const audio = document.getElementById('audio');
   document.getElementById('play').click();
   assert.equal(audio.paused, true);
+  assert.equal(document.querySelector('#play use').getAttribute('href'), '#dap-play');
+  assert.equal(document.getElementById('play').getAttribute('aria-label'), 'Play narration');
   const current = app.data();
   current.position = 15;
   app.setData(current);
@@ -197,15 +245,35 @@ test('temporary status failure announces reconnection with bounded backoff', asy
   await app.timers.at(-1).callback();
   await settle();
   assert.equal(app.window.document.getElementById('error').hidden, true);
-  assert.equal(app.timers.at(-1).delay, 2000);
+  assert.ok(app.timers.at(-1).delay >= 24000, 'a recovered connection returns to the slow poll');
+});
+
+test('polls land just after a scheduled handoff and when the edition loops', async () => {
+  const app = await boot();
+  const { document } = app.window;
+  app.setData({ ...app.data(), next: { room: 'planet', pulse: 'climate', in: 4 } });
+  await app.timers.at(-1).callback();
+  await settle();
+  const delay = app.timers.at(-1).delay;
+  assert.ok(delay >= 4500 && delay <= 7000, `poll after the announced handoff, got ${delay}`);
+
+  document.getElementById('audio').dispatchEvent(new app.window.Event('ended'));
+  assert.ok(app.timers.at(-1).delay <= 3000, 'the edition boundary triggers a prompt poll');
+
+  Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+  document.getElementById('audio').pause();
+  const before = app.requests.length;
+  await app.timers.at(-1).callback();
+  await settle();
+  assert.equal(app.requests.length, before, 'a hidden, paused player does not poll');
 });
 
 
 test('deployed and loopback player files remain synchronized', () => {
   const root = new URL('../../', import.meta.url);
-  for (const name of ['index.html', 'player.js']) {
-    const deployed = readFileSync(new URL(`cloudflare/assets/${name}`, root), 'utf8');
-    const local = readFileSync(new URL(`src/news_channel/live/player/${name}`, root), 'utf8');
-    assert.equal(local, deployed);
+  for (const name of ['index.html', 'player.js', 'favicon.ico', 'apple-touch-icon.png']) {
+    const deployed = readFileSync(new URL(`cloudflare/assets/${name}`, root));
+    const local = readFileSync(new URL(`src/news_channel/live/player/${name}`, root));
+    assert.ok(local.equals(deployed), `${name} differs between deployed and loopback players`);
   }
 });

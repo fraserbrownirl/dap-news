@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlparse
 
 # The player page lives next to this module.
 _PLAYER_DIR = Path(__file__).resolve().parent / "player"
+_PLAYER_ICONS = {"/favicon.ico": "image/x-icon", "/apple-touch-icon.png": "image/png"}
 
 _CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -28,6 +29,7 @@ _CONTENT_TYPES = {
     ".css": "text/css; charset=utf-8",
     ".json": "application/json; charset=utf-8",
     ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
     ".png": "image/png",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -203,6 +205,14 @@ def _make_handler(bundle):
                     self._send(500, b"player script missing", "text/plain")
                     return
                 self._send(200, body, _CONTENT_TYPES[".js"])
+                return
+            if path in _PLAYER_ICONS:
+                try:
+                    body = (_PLAYER_DIR / path.lstrip("/")).read_bytes()
+                except OSError:
+                    self._send(404, b"icon missing", "text/plain")
+                    return
+                self._send(200, body, _PLAYER_ICONS[path])
                 return
             current = bundle() if callable(bundle) else bundle
             timeline_json = json.dumps(current["timeline"], ensure_ascii=False).encode("utf-8")

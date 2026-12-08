@@ -36,29 +36,29 @@ const WRITE_SCHEMA = {
     properties: {
       headline: { type: 'string', minLength: 1 },
       caption: { type: 'string', minLength: 1 },
-      sentences: {
-        type: 'array',
-        items: { type: 'string', minLength: 1 },
-        minItems: 3,
-        maxItems: 3,
-      },
+      // Beats hold their own sentences, so coverage and ordering are structural:
+      // Python flattens them and derives sentence ranges and beat IDs.
       beats: {
         type: 'array',
-        minItems: 2,
+        minItems: 1,
         maxItems: 2,
         items: {
           type: 'object',
           properties: {
-            sentence_start: { type: 'integer', minimum: 0 },
-            sentence_end: { type: 'integer', minimum: 0 },
+            sentences: {
+              type: 'array',
+              items: { type: 'string', minLength: 1 },
+              minItems: 1,
+              maxItems: 3,
+            },
             visual_brief: { type: 'string', minLength: 1 },
           },
-          required: ['sentence_start', 'sentence_end', 'visual_brief'],
+          required: ['sentences', 'visual_brief'],
           additionalProperties: false,
         },
       },
     },
-    required: ['headline', 'caption', 'sentences', 'beats'],
+    required: ['headline', 'caption', 'beats'],
     additionalProperties: false,
   },
 };
@@ -86,6 +86,20 @@ const LOCALIZE_SCHEMA = {
   },
 };
 
+// The grammar pins the localized beat count to the English one.
+function localizeSchema(beats) {
+  const count = Array.isArray(beats) && beats.length ? beats.length : 1;
+  const schema = structuredClone(LOCALIZE_SCHEMA);
+  Object.assign(schema.schema.properties.beats, { minItems: count, maxItems: count });
+  return schema;
+}
+
+// The parent closed its end (it exited or was restarted): stop quietly.
+process.stdout.on('error', (error) => {
+  if (error.code === 'EPIPE') process.exit(0);
+  throw error;
+});
+
 function respond(response) {
   process.stdout.write(`${JSON.stringify(response)}\n`);
 }
@@ -104,14 +118,25 @@ async function ensureModelLoaded() {
       } catch {
         log('model not loaded yet; loading it');
       }
-      const loadedId = await loadModel({
+      const options = {
         modelSrc: MODEL_ID,
         modelType: 'llm',
         modelConfig: { ctxSize: 8192, flashAttention: 'on' },
-      });
+      };
+      let loadedId;
+      try {
+        loadedId = await loadModel(options);
+      } catch (error) {
+        // A load occasionally times out inside the runtime; one retry is enough.
+        log(`model load failed (${error?.message || error}); retrying once`);
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        loadedId = await loadModel(options);
+      }
       ownedModelId = loadedId;
       return loadedId;
     })();
+    // Do not cache a failed load: the next request tries again.
+    modelIdPromise.catch(() => { modelIdPromise = undefined; });
   }
   return modelIdPromise;
 }
@@ -163,7 +188,7 @@ function writePrompt(story, previousError) {
     : '';
   return `You write broadcast news copy for a local multilingual news channel.${retry}
 
-Using ONLY the story fields below, write exactly 3 factual broadcast sentences about the story. Then group consecutive sentences into two visual beats for illustrations that change as narration advances.
+Using ONLY the story fields below, write 2 to 4 factual broadcast sentences about the story, grouped into one or two visual beats. Each beat is shown with one illustration while its sentences are read.
 
 Story fields:
 ${storyFields(story)}
@@ -172,15 +197,18 @@ Respond with ONLY one JSON object — no markdown fences, no commentary, no reas
 {
   "headline": "<short broadcast headline>",
   "caption": "<very short on-screen caption>",
-  "sentences": ["<sentence 1>", "<sentence 2>"],
-  "beats": [{"sentence_start": 0, "sentence_end": 1, "visual_brief": "<first editorial illustration>"}, {"sentence_start": 2, "sentence_end": 2, "visual_brief": "<second editorial illustration>"}]
+  "beats": [
+    {"sentences": ["<sentence>", "<sentence>"], "visual_brief": "<illustration for these sentences>"},
+    {"sentences": ["<sentence>"], "visual_brief": "<a different illustration>"}
+  ]
 }
 
 Rules:
 - Sentences must be factual and based only on the supplied fields; invent nothing.
-- Beat ranges are inclusive, zero-based indices into "sentences": contiguous, ordered, covering every sentence exactly once.
-- Never split a sentence across beats. Always use exactly these two ranges: sentences 0-1 for beat one and sentence 2 for beat two.
-- Each visual_brief describes a different relevant editorial illustration for its beat: no lettering or text inside the image, no invented reporting.`;
+- Write 2 to 4 sentences in total, in reading order.
+- Use one beat when the story has a single visual idea; use two beats only when it has two distinct visual moments.
+- Each visual_brief describes one concrete scene a painter could illustrate: people, places, objects and actions that fit the story.
+- A visual_brief never asks for written words: no headlines, titles, captions, labels, signs, banners, slogans, logos, quoted text, charts, diagrams, infographics, or side-by-side comparison panels. Screens and documents may appear in the background but are never the subject.`;
 }
 
 function localizePrompt(req, previousError) {
@@ -200,7 +228,7 @@ Respond with ONLY one JSON object — no markdown fences, no commentary — with
 {
   "headline": "<localized headline>",
   "caption": "<localized caption>",
-  "beats": [{"text": "<localized text for beat 1>"}, {"text": "<localized text for beat 2>"}]
+  "beats": [${beats.map((_, i) => `{"text": "<localized text for beat ${i + 1}>"}`).join(', ')}]
 }
 
 Rules:
@@ -237,7 +265,7 @@ rl.on('line', async (line) => {
     } else {
       throw new Error(`unknown op: ${JSON.stringify(op)}`);
     }
-    const schema = op === 'write' ? WRITE_SCHEMA : LOCALIZE_SCHEMA;
+    const schema = op === 'write' ? WRITE_SCHEMA : localizeSchema(req.beats);
     const text = await askModel(prompt, schema);
     respond({ id, ok: true, result: { text } });
     log(`request ${id} done`);
