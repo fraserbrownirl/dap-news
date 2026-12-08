@@ -40,7 +40,7 @@ This repository is both the live **DAP.news** codebase and a forkable template. 
    - concatenates each language's narration into one 64 kbps AAC (`.m4a`) file whose timeline comes straight from the beat WAV lengths.
 4. **Cloudflare serves everyone.** Immutable media and provenance files upload to R2, get verified by byte size, and commit via one authenticated descriptor to a single Durable Object coordinator. Viewers fetch static assets from Cloudflare; the producer stays private.
 5. **Continuous playout.** Topics rotate round-robin across newsrooms (**Desk, World, Technology, Markets, Security, Planet**). While the next edition builds, the current one replays seamlessly and hands off only at an edition boundary.
-
+6. **The entire build** is available to watch [here](https://youtu.be/SJOav3wc3TI)
 ---
 
 ## Local quickstart
