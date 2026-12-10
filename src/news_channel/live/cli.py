@@ -178,8 +178,28 @@ def run_air(args, config) -> int:
             Path(args.publish_token_file).read_text(encoding="utf-8").strip(),
         )
     languages = [value.strip() for value in args.languages.split(",") if value.strip()]
+    studio_manifest = None
+    if getattr(args, "studio_manifest", None):
+        manifest_path = Path(args.studio_manifest)
+        raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_dir = manifest_path.parent
+        studio_media = {}
+        for info in (raw_manifest.get("rooms") or {}).values():
+            rel = info.get("still")
+            if rel and not rel.startswith("http"):
+                studio_media[f"media/studio/{rel}"] = str(manifest_dir / rel)
+                info["still"] = f"/media/studio/{rel}"
+        for item in (raw_manifest.get("transitions") or {}).values():
+            for field in ("video", "still"):
+                rel = item.get(field)
+                if rel and not rel.startswith("http"):
+                    studio_media[f"media/studio/{rel}"] = str(manifest_dir / rel)
+                    item[field] = f"/media/studio/{rel}"
+        raw_manifest["media"] = studio_media
+        studio_manifest = raw_manifest
+
     queue = EditionQueue(output / "editions.sqlite")
-    state = ChannelState(output / "checkpoint.json")
+    state = ChannelState(output / "checkpoint.json", studio_manifest=studio_manifest)
     state.restore()
 
     def build(edition):
@@ -245,4 +265,34 @@ def run_air(args, config) -> int:
         publisher=publish_remote if publisher else None,
     )
     serve_channel(service, host=args.host, port=args.port)
+    return 0
+
+
+def run_studio(args) -> int:
+    from .studio import StudioPublisher, build_studio_pack
+
+    output = Path(args.output)
+    if not args.publish_only:
+        manifest = build_studio_pack(
+            output,
+            rooms=args.rooms,
+            version=args.version,
+            fps=args.fps,
+            blocks=args.blocks,
+            timeout=args.timeout,
+        )
+        print(
+            f"built studio pack {manifest['version']}: "
+            f"{len(manifest['rooms'])} rooms, {len(manifest['transitions'])} transitions"
+        )
+    if args.publish_url:
+        if not args.publish_token_file:
+            print("error: --publish-token-file is required with --publish-url", file=sys.stderr)
+            return 1
+        token = Path(args.publish_token_file).read_text(encoding="utf-8").strip()
+        remote = StudioPublisher(args.publish_url, token).publish(output, version=args.version)
+        print(
+            f"published studio pack {remote['version']} to {args.publish_url} "
+            f"({len(remote['transitions'])} transitions)"
+        )
     return 0

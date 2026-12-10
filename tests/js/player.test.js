@@ -387,3 +387,62 @@ test('optional beat video loops in sync with narration, survives language switch
   assert.equal(video.hidden, true);
   assert.equal(plate.src, 'https://media.test/second.png');
 });
+
+
+test('studio transition seeks for late viewers, falls back to destination still, and hands off to new narration', async () => {
+  const app = await boot();
+  const { document } = app.window;
+  const audio = document.getElementById('audio');
+  const video = document.getElementById('plateVideo');
+  const plate = document.getElementById('plate');
+
+  // Mid-transition status arrives (viewer reconnects or polls at 2.4s into 5s clip).
+  const mid = {
+    ...channel('generation-1'),
+    transition: {
+      active: true,
+      from: 'desk',
+      to: 'technology',
+      generation: 'generation-2',
+      duration: 5,
+      position: 2.4,
+      remaining: 2.6,
+      video: 'https://media.test/desk-to-technology.mp4',
+      still: 'https://media.test/tech-still.webp',
+    },
+    next: { generation: 'generation-2', room: 'technology', pulse: 'robotics', in: 2.6, transitionIn: 0 },
+  };
+  app.setData(mid);
+  await app.timers.at(-1).callback();
+  await settle();
+
+  assert.equal(audio.paused, true);
+  assert.equal(plate.src, 'https://media.test/tech-still.webp');
+  assert.equal(video.hidden, false);
+  assert.equal(video.loop, false);
+  assert.equal(video.src, 'https://media.test/desk-to-technology.mp4');
+  assert.equal(video.currentTime, 2.4);
+  assert.equal(document.getElementById('headline').textContent, 'Moving to Technology');
+  assert.ok(app.requests.includes('/api/channel?generation=generation-2'));
+
+  // Missing clip falls back to destination still until narrationStart.
+  const noClip = {
+    ...mid,
+    transition: { ...mid.transition, video: null },
+  };
+  app.setData(noClip);
+  await app.timers.at(-1).callback();
+  await settle();
+  assert.equal(video.hidden, true);
+  assert.equal(plate.src, 'https://media.test/tech-still.webp');
+
+  // At narrationStart, transition clears and generation-2 airs.
+  const next = channel('generation-2');
+  next.channels.en.stories[0].headline = 'Technology live report';
+  next.channels.en.headline = 'Technology live report';
+  app.setData(next);
+  await app.timers.at(-1).callback();
+  await settle();
+  assert.equal(document.getElementById('headline').textContent, 'Technology live report');
+  assert.equal(audio.paused, false);
+});

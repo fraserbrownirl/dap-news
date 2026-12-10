@@ -24,6 +24,8 @@
   let frameId = 0;
   let metricsGeneration;
   let nextEdition = null;
+  let activeTransition = null;
+  let prefetchedGeneration = null;
 
   function fail(message, reconnecting = false) {
     connectionError = reconnecting;
@@ -137,15 +139,20 @@
   function syncClipPlayback() {
     const clip = el("plateVideo");
     if (!clip || clip.hidden || !clip.getAttribute("src")) return;
+    if (activeTransition) {
+      if (playIntent) clip.play().catch(() => {});
+      else clip.pause();
+      return;
+    }
     if (audio.paused) clip.pause();
     else clip.play().catch(() => {});
   }
 
-  function showImage(src, caption, videoSrc = null) {
+  function showImage(src, caption, videoSrc = null, { loop = true, seekTo = null } = {}) {
     const plate = el("plate");
     plate.alt = caption || "";
     const previous = plate.getAttribute("src");
-    if (previous !== src) {
+    if (src && previous !== src) {
       if (previous && !reducedMotion()) {
         el("platePrev").src = previous;
         plate.classList.add("entering");
@@ -155,15 +162,55 @@
     const clip = el("plateVideo");
     if (!clip) return;
     if (videoSrc && !reducedMotion()) {
+      clip.loop = loop;
       clip.poster = src || "";
-      if (clip.getAttribute("src") !== videoSrc) {
+      const changed = clip.getAttribute("src") !== videoSrc;
+      if (changed) {
         clip.src = videoSrc;
         clip.load();
+      }
+      if (typeof seekTo === "number" && seekTo > 0) {
+        const applySeek = () => {
+          const max = Number.isFinite(clip.duration) && clip.duration > 0 ? Math.max(0, clip.duration - 0.05) : seekTo;
+          try { clip.currentTime = Math.min(seekTo, max); } catch {}
+        };
+        if (clip.readyState >= 1) applySeek();
+        else clip.addEventListener("loadedmetadata", applySeek, { once: true });
       }
       clip.hidden = false;
       syncClipPlayback();
     } else {
       hideClip();
+    }
+  }
+
+  function applyTransition(transition) {
+    if (!transition?.active) {
+      if (!activeTransition) return;
+      activeTransition = null;
+      const clip = el("plateVideo");
+      if (clip) clip.loop = true;
+      currentBeat = null;
+      return;
+    }
+    const wasActive = Boolean(activeTransition);
+    activeTransition = transition;
+    if (!audio.paused) audio.pause();
+    el("roomName").textContent = roomTitle(transition.to);
+    el("headline").textContent = `Moving to ${roomTitle(transition.to)}`;
+    el("nextRoom").textContent = `${roomTitle(transition.to)} newsroom next in`;
+    el("remaining").textContent = formatTime(transition.remaining || 0);
+    const clip = el("plateVideo");
+    const needSeek = !wasActive || !clip || clip.getAttribute("src") !== transition.video;
+    showImage(
+      transition.still || "",
+      `Moving to ${roomTitle(transition.to)}`,
+      transition.video || null,
+      { loop: false, seekTo: needSeek ? (transition.position || 0) : null },
+    );
+    if (transition.generation && prefetchedGeneration !== transition.generation) {
+      prefetchedGeneration = transition.generation;
+      fetch(`/api/channel?generation=${encodeURIComponent(transition.generation)}`).catch(() => {});
     }
   }
 
@@ -253,7 +300,7 @@
   }
 
   function sync() {
-    if (!timeline?.beats.length) return;
+    if (activeTransition || !timeline?.beats.length) return;
     const time = audio.currentTime || 0;
     const beat = beatAt(time);
     const story = beat.story || timeline;
@@ -368,6 +415,7 @@
       probe.load();
       if (token !== loadToken) return false;
 
+      applyTransition(null);
       channelData = data;
       setNext(data.next);
       currentLanguage = language;
@@ -473,7 +521,7 @@
 
   async function poll() {
     if (polling) return;
-    if (document.hidden && audio.paused && !needsRecovery) {
+    if (document.hidden && audio.paused && !needsRecovery && !activeTransition) {
       schedulePoll();
       return;
     }
@@ -483,14 +531,25 @@
       const status = await fetchChannel(true);
       pollFailures = 0;
       setNext(status.next);
-      if (status.next) delay = Math.min(delay, status.next.in * 1000 + soon());
-      if (needsRecovery || status.generation !== currentGeneration) {
-        // Recovery asks the coordinator for the authoritative (possibly emergency) media.
-        const data = needsRecovery ? await fetchChannel() : await withDescriptor(status);
-        const language = data.channels[currentLanguage] ? currentLanguage : data.default || "en";
-        await selectLanguage(language, data.position || 0, data);
-      } else if (channelData) {
-        channelData = { ...channelData, ...status, channels: channelData.channels };
+      if (status.transition?.active) {
+        applyTransition(status.transition);
+        delay = Math.min(delay, Math.max(200, Math.round((status.transition.remaining || 0) * 1000) + 150));
+      } else {
+        if (activeTransition) applyTransition(null);
+        if (status.next) {
+          const nextDue = typeof status.next.transitionIn === "number" && status.next.transitionIn > 0
+            ? status.next.transitionIn
+            : status.next.in;
+          delay = Math.min(delay, nextDue * 1000 + soon());
+        }
+        if (needsRecovery || status.generation !== currentGeneration) {
+          // Recovery asks the coordinator for the authoritative (possibly emergency) media.
+          const data = needsRecovery ? await fetchChannel() : await withDescriptor(status);
+          const language = data.channels[currentLanguage] ? currentLanguage : data.default || "en";
+          await selectLanguage(language, data.position || 0, data);
+        } else if (channelData) {
+          channelData = { ...channelData, ...status, channels: channelData.channels };
+        }
       }
       if (connectionError) clearError();
     } catch (error) {
@@ -657,11 +716,23 @@
       return;
     }
     channelData = data;
+    setNext(data.next);
     updateLanguageMenu(data.channels);
     const requested = new URLSearchParams(location.search).get("lang");
     let stored = null;
     try { stored = localStorage.getItem("dap:language"); } catch {}
     const selected = data.channels[requested] ? requested : data.channels[stored] ? stored : data.default || "en";
+    if (data.transition?.active) {
+      currentGeneration = data.generation || "preview";
+      currentLanguage = selected;
+      timeline = data.channels[selected];
+      initialized = true;
+      applyTransition(data.transition);
+      schedulePoll(Math.max(200, Math.round((data.transition.remaining || 0) * 1000) + 150));
+      return;
+    }
     await selectLanguage(selected, data.position || 0);
-  }).catch((error) => fail(error.message, true)).finally(() => schedulePoll());
+  }).catch((error) => fail(error.message, true)).finally(() => {
+    if (!pollTimer) schedulePoll();
+  });
 })();

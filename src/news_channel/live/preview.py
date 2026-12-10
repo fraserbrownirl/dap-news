@@ -241,7 +241,7 @@ def _make_handler(bundle):
                 "channels": current.get("channels")
                 or {current["timeline"].get("language", "en"): current["timeline"]},
             }
-            for key in ("generation", "position", "replay", "status"):
+            for key in ("generation", "position", "replay", "status", "next", "transition"):
                 if key in current:
                     channel_payload[key] = current[key]
             channel_json = json.dumps(channel_payload, ensure_ascii=False).encode("utf-8")

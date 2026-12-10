@@ -108,6 +108,41 @@ def main(argv: list[str] | None = None, worker_factory=None) -> int:
         default=0,
         help="Animate up to N generated beat stills per edition with QVAC Wan 2.1 I2V",
     )
+    air_p.add_argument(
+        "--studio-manifest",
+        default=None,
+        help="Optional local studio transition manifest.json for loopback channel handoffs",
+    )
+
+    studio_p = sub.add_parser(
+        "studio",
+        help="Generate and optionally publish studio transition clips (Klein + ABot-World)",
+    )
+    studio_p.add_argument(
+        "--rooms",
+        default="all",
+        help="Comma-separated room slugs (e.g. desk,technology) or 'all' (6 rooms, 30 pairs)",
+    )
+    studio_p.add_argument("--output", default="output/studio", help="Output pack directory")
+    studio_p.add_argument("--version", default=None, help="Explicit pack version identifier")
+    studio_p.add_argument("--blocks", type=int, default=3, help="ABot-World step blocks per walk")
+    studio_p.add_argument("--fps", type=int, default=16, help="Output frame rate")
+    studio_p.add_argument("--timeout", type=float, default=600.0, help="Worker deadline per step")
+    studio_p.add_argument(
+        "--publish-only",
+        action="store_true",
+        help="Skip generation and publish an existing manifest.json in --output",
+    )
+    studio_p.add_argument(
+        "--publish-url",
+        default=None,
+        help="Optional Cloudflare channel URL to upload the studio pack under keep/studio/",
+    )
+    studio_p.add_argument(
+        "--publish-token-file",
+        default=None,
+        help="Mode-0600 file containing the Cloudflare PUBLISH_TOKEN",
+    )
 
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
@@ -141,6 +176,11 @@ def main(argv: list[str] | None = None, worker_factory=None) -> int:
         from news_channel.live.cli import run_air
 
         return run_air(args, cfg)
+
+    if args.command == "studio":
+        from news_channel.live.cli import run_studio
+
+        return run_studio(args)
 
     if args.command == "distribute":
         result = drain(cfg, dry_run=args.dry_run)

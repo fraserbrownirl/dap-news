@@ -41,6 +41,82 @@ function mediaKey(pathname) {
   return key;
 }
 
+function studioMediaKey(pathname) {
+  const rest = pathname.replace(/^\/api\/studio\/media\//, '');
+  if (!rest || rest.includes('..') || rest.startsWith('/')) throw new Error('invalid studio key');
+  const slash = rest.indexOf('/');
+  if (slash <= 0 || slash === rest.length - 1) throw new Error('studio key requires <version>/<path>');
+  const version = rest.slice(0, slash);
+  if (!/^[a-zA-Z0-9._-]{1,64}$/.test(version)) throw new Error('invalid studio version');
+  return { version, key: `keep/studio/${rest}` };
+}
+
+function studioManifestError(body, expectedOrigin) {
+  if (!body || typeof body !== 'object') return 'invalid studio manifest';
+  if (!/^[a-zA-Z0-9._-]{1,64}$/.test(body.version || '')) return 'invalid studio version';
+  if (!expectedOrigin) return 'channel origin is required';
+  const prefix = `/media/keep/studio/${body.version}/`;
+  const checkUrl = (value, label) => {
+    try {
+      const url = new URL(value);
+      if (url.origin !== expectedOrigin) return `${label} origin does not match channel`;
+      if (!url.pathname.startsWith(prefix)) return `${label} is outside the studio version prefix`;
+      return null;
+    } catch {
+      return `${label} must be an absolute URL`;
+    }
+  };
+  if (body.rooms && typeof body.rooms === 'object') {
+    for (const [room, info] of Object.entries(body.rooms)) {
+      if (!info?.still) continue;
+      const err = checkUrl(info.still, `rooms.${room}.still`);
+      if (err) return err;
+    }
+  }
+  if (!body.transitions || typeof body.transitions !== 'object') {
+    return 'studio manifest requires transitions';
+  }
+  for (const [pair, item] of Object.entries(body.transitions)) {
+    if (!item || typeof item !== 'object') return `transitions.${pair} must be an object`;
+    if (!(item.duration > 0)) return `transitions.${pair} requires positive duration`;
+    if (item.video) {
+      const err = checkUrl(item.video, `transitions.${pair}.video`);
+      if (err) return err;
+    }
+    if (item.still) {
+      const err = checkUrl(item.still, `transitions.${pair}.still`);
+      if (err) return err;
+    }
+    if (!item.video && !item.still) {
+      return `transitions.${pair} needs video or still`;
+    }
+  }
+  return null;
+}
+
+async function putImmutableMedia(request, env, key) {
+  const url = `${new URL(request.url).origin}/media/${key}`;
+  const existing = await env.MEDIA.head(key);
+  if (existing) {
+    const declaredSize = Number(request.headers.get('Content-Length'));
+    const declaredHash = request.headers.get('X-Content-SHA256');
+    const storedHash = existing.customMetadata?.sha256;
+    const sameHash = storedHash && declaredHash === storedHash;
+    const legacySameSize = !storedHash && existing.size === declaredSize;
+    if (sameHash || legacySameSize) return json({ key, url, idempotent: true });
+    return json({ error: 'immutable media already exists with different metadata' }, 409);
+  }
+  const sha256 = request.headers.get('X-Content-SHA256');
+  await env.MEDIA.put(key, request.body, {
+    httpMetadata: {
+      contentType: request.headers.get('Content-Type') || 'application/octet-stream',
+      cacheControl: 'public, max-age=31536000, immutable',
+    },
+    ...(sha256 ? { customMetadata: { sha256 } } : {}),
+  });
+  return json({ key, url });
+}
+
 function byteRange(header, size) {
   if (!header) return null;
   const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
@@ -66,26 +142,7 @@ async function media(request, env, key) {
   if (request.method === 'PUT') {
     if (!authorized(request, env)) return json({ error: 'unauthorized' }, 401);
     if (!key.startsWith('editions/')) return json({ error: 'invalid prefix' }, 400);
-    const url = `${new URL(request.url).origin}/media/${key}`;
-    const existing = await env.MEDIA.head(key);
-    if (existing) {
-      const declaredSize = Number(request.headers.get('Content-Length'));
-      const declaredHash = request.headers.get('X-Content-SHA256');
-      const storedHash = existing.customMetadata?.sha256;
-      const sameHash = storedHash && declaredHash === storedHash;
-      const legacySameSize = !storedHash && existing.size === declaredSize;
-      if (sameHash || legacySameSize) return json({ key, url, idempotent: true });
-      return json({ error: 'immutable media already exists with different metadata' }, 409);
-    }
-    const sha256 = request.headers.get('X-Content-SHA256');
-    await env.MEDIA.put(key, request.body, {
-      httpMetadata: {
-        contentType: request.headers.get('Content-Type') || 'application/octet-stream',
-        cacheControl: 'public, max-age=31536000, immutable',
-      },
-      ...(sha256 ? { customMetadata: { sha256 } } : {}),
-    });
-    return json({ key, url });
+    return putImmutableMedia(request, env, key);
   }
   if (!['GET', 'HEAD'].includes(request.method)) {
     return json({ error: 'method not allowed' }, 405);
@@ -207,6 +264,28 @@ export class ChannelCoordinator {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.env = env;
+    this.studioManifestLoaded = false;
+    this.studioManifest = null;
+  }
+
+  async getStudioManifest() {
+    if (!this.studioManifestLoaded) {
+      this.studioManifest = await this.readJSON('keep/studio/manifest.json');
+      this.studioManifestLoaded = true;
+    }
+    return this.studioManifest;
+  }
+
+  resolveTransition(manifest, fromRoom, toRoom) {
+    const from = String(fromRoom || '').trim().toLowerCase();
+    const to = String(toRoom || '').trim().toLowerCase();
+    if (!manifest || !from || !to || from === to) return null;
+    const entry = manifest.transitions?.[`${from}->${to}`] || null;
+    const still = entry?.still || manifest.rooms?.[to]?.still || null;
+    const video = entry?.video || null;
+    const duration = Number(entry?.duration || manifest.defaultDuration || 0);
+    if (!(duration > 0) || (!video && !still)) return null;
+    return { from, to, duration, video, still };
   }
 
   async readJSON(key) {
@@ -311,6 +390,18 @@ export class ChannelCoordinator {
 
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === '/studio-manifest' && request.method === 'POST') {
+      if (!authorized(request, this.env)) return json({ error: 'unauthorized' }, 401);
+      let manifest;
+      try {
+        manifest = await request.json();
+      } catch {
+        return json({ error: 'invalid JSON' }, 400);
+      }
+      this.studioManifest = manifest;
+      this.studioManifestLoaded = true;
+      return json({ ok: true, version: manifest?.version || null });
+    }
     if (url.pathname === '/publish' && request.method === 'POST') {
       if (!authorized(request, this.env)) return json({ error: 'unauthorized' }, 401);
       let body;
@@ -365,7 +456,16 @@ export class ChannelCoordinator {
       } else {
         const duration = editionDuration(current.channels) * 1000;
         const elapsed = Math.max(0, Date.now() - current.started);
-        edition.available = current.started + (Math.floor(elapsed / duration) + 1) * duration;
+        const transitionStart = current.started + (Math.floor(elapsed / duration) + 1) * duration;
+        const manifest = await this.getStudioManifest();
+        const transition = this.resolveTransition(manifest, current.room, edition.room);
+        const narrationStart = transition
+          ? transitionStart + Math.round(transition.duration * 1000)
+          : transitionStart;
+        edition.transitionStart = transitionStart;
+        edition.narrationStart = narrationStart;
+        edition.available = narrationStart;
+        edition.transition = transition;
         await this.ctx.storage.put('pending', edition);
         await this.scheduleHandoff(edition);
       }
@@ -400,14 +500,20 @@ export class ChannelCoordinator {
     if (pending && now >= pending.available) {
       current = { ...pending, started: now, replayCount: 0 };
       delete current.available;
+      delete current.transitionStart;
+      delete current.narrationStart;
+      delete current.transition;
       pending = null;
       await this.ctx.storage.delete('pending');
       await this.ctx.storage.put('current', current);
       changed = true;
     } else {
+      const inTransition = Boolean(
+        pending?.transition && now >= (pending.transitionStart ?? pending.available) && now < pending.available,
+      );
       const duration = editionDuration(current.channels) * 1000;
       const elapsed = now - current.started;
-      if (elapsed >= duration) {
+      if (!inTransition && elapsed >= duration) {
         const cycles = Math.floor(elapsed / duration);
         current.started += cycles * duration;
         current.replayCount += cycles;
@@ -425,10 +531,14 @@ export class ChannelCoordinator {
     if (!current) {
       return { status: 'preparing', generation: 'none', position: 0, replay: false, default: 'en', languages: [], channels: statusOnly ? undefined : {} };
     }
+    const transitionStart = pending ? (pending.transitionStart ?? pending.available) : null;
+    const narrationStart = pending ? (pending.narrationStart ?? pending.available) : null;
+    const inTransition = Boolean(pending?.transition && now >= transitionStart && now < narrationStart);
+    const maxPos = editionDuration(current.channels);
     const response = {
       status: 'live',
       generation: current.generation,
-      position: Math.max(0, (now - current.started) / 1000),
+      position: inTransition ? Math.min(maxPos, Math.max(0, (now - current.started) / 1000)) : Math.max(0, (now - current.started) / 1000),
       replay: current.replayCount > 0,
       default: current.default,
       editionAt: current.editionAt,
@@ -436,13 +546,31 @@ export class ChannelCoordinator {
       room: current.room,
       sourceNotes: current.sourceNotes,
       languages: Object.keys(current.channels),
-      // The edition scheduled to follow this one, if one is ready; `in` is seconds until it airs.
+      // The edition scheduled to follow this one, if one is ready; `in` is seconds until narration starts.
       next: pending
         ? {
           generation: pending.generation,
           room: pending.room,
           pulse: pending.pulse,
-          in: Math.max(0, (pending.available - now) / 1000),
+          in: Math.max(0, (narrationStart - now) / 1000),
+          transitionStart,
+          narrationStart,
+          transitionIn: Math.max(0, (transitionStart - now) / 1000),
+        }
+        : null,
+      transition: inTransition
+        ? {
+          active: true,
+          from: pending.transition.from,
+          to: pending.transition.to,
+          generation: pending.generation,
+          started: transitionStart,
+          narrationStart,
+          duration: pending.transition.duration,
+          position: Math.max(0, (now - transitionStart) / 1000),
+          remaining: Math.max(0, (narrationStart - now) / 1000),
+          video: pending.transition.video || null,
+          still: pending.transition.still || null,
         }
         : null,
     };
@@ -491,6 +619,52 @@ export default {
           'X-Channel-Origin': url.origin,
         },
         body: request.body,
+      });
+    }
+    if (url.pathname.startsWith('/api/studio/media/') && request.method === 'PUT') {
+      if (!authorized(request, env)) return json({ error: 'unauthorized' }, 401);
+      try {
+        const { key } = studioMediaKey(url.pathname);
+        return await putImmutableMedia(request, env, key);
+      } catch (error) {
+        return json({ error: error.message }, 400);
+      }
+    }
+    if (url.pathname === '/api/studio/manifest' && request.method === 'PUT') {
+      if (!authorized(request, env)) return json({ error: 'unauthorized' }, 401);
+      let manifest;
+      try {
+        manifest = await request.json();
+      } catch {
+        return json({ error: 'invalid JSON' }, 400);
+      }
+      const invalid = studioManifestError(manifest, url.origin);
+      if (invalid) return json({ error: invalid }, 400);
+      const encoded = JSON.stringify(manifest);
+      await env.MEDIA.put(`keep/studio/${manifest.version}/manifest.json`, encoded, {
+        httpMetadata: {
+          contentType: 'application/json',
+          cacheControl: 'public, max-age=31536000, immutable',
+        },
+      });
+      await env.MEDIA.put('keep/studio/manifest.json', encoded, {
+        httpMetadata: { contentType: 'application/json', cacheControl: 'no-store' },
+      });
+      if (env.CHANNEL) {
+        const id = env.CHANNEL.idFromName('primary');
+        await env.CHANNEL.get(id).fetch('https://coordinator/studio-manifest', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: request.headers.get('Authorization') || '',
+          },
+          body: encoded,
+        });
+      }
+      return json({
+        ok: true,
+        version: manifest.version,
+        url: `${url.origin}/media/keep/studio/${manifest.version}/manifest.json`,
       });
     }
     if (url.pathname.startsWith('/media/') || url.pathname.startsWith('/api/media/')) {

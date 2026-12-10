@@ -2,6 +2,9 @@ import readline from 'node:readline';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
+  ABOT_WORLD_0_5B_LF_TAEHV_VAE,
+  ABOT_WORLD_0_5B_LF_WAN_VAE,
+  ABOT_WORLD_0_5B_Q8_0,
   CLIP_VISION_H,
   close as closeQvac,
   diffusion,
@@ -11,11 +14,14 @@ import {
   QWEN3_4B_Q4_K_M,
   textToSpeech,
   TTS_MULTILINGUAL_SUPERTONIC3_Q8_0,
+  UMT5_XXL_ENC_Q8_0,
   UMT5_XXL_FP16,
   unloadModel,
   video,
   WAN2_1_I2V_14B_480P_Q4_K_M,
   WAN_2_1_COMFYUI_REPACKAGED_VAE,
+  worldCreateScene,
+  worldStep,
 } from '@qvac/sdk';
 
 function createWavHeader(dataLength, sampleRate) {
@@ -75,9 +81,11 @@ async function loadOnceMore(options, family) {
 let speechModel = null;
 let imageModel = null;
 let videoModel = null;
+let worldModel = null;
 let speechProgress = -1;
 let imageProgress = -1;
 let videoProgress = -1;
+let worldProgress = -1;
 
 async function releaseSpeech() {
   if (!speechModel) return;
@@ -106,6 +114,16 @@ async function releaseVideo() {
     await unloadModel({ modelId: loaded.id, clearStorage: false });
   } finally {
     videoModel = null;
+  }
+}
+
+async function releaseWorld() {
+  if (!worldModel) return;
+  const loaded = worldModel;
+  try {
+    await unloadModel({ modelId: loaded.id, clearStorage: false });
+  } finally {
+    worldModel = null;
   }
 }
 
@@ -292,18 +310,100 @@ async function animate(request) {
   return { path: request.output, profile: 'wan_2_1_i2v_14b', frames, fps };
 }
 
+async function ensureWorld(seed = 42) {
+  if (worldModel) return worldModel.id;
+  await releaseSpeech();
+  await releaseImage();
+  await releaseVideo();
+  const id = await loadOnceMore({
+    modelSrc: ABOT_WORLD_0_5B_Q8_0,
+    modelType: 'sdcpp-generation',
+    modelConfig: {
+      mode: 'world',
+      // Do not swap these two VAEs: taehv decodes streamed blocks; wan vae encodes the first frame.
+      taehvModelSrc: ABOT_WORLD_0_5B_LF_TAEHV_VAE,
+      t5XxlModelSrc: UMT5_XXL_ENC_Q8_0,
+      vaeModelSrc: ABOT_WORLD_0_5B_LF_WAN_VAE,
+      world: {
+        seed: Number.isFinite(seed) ? seed : 42,
+        kvCache: true,
+        frameJpegQuality: 85,
+      },
+    },
+    onProgress: (progress) => {
+      const percentage = Math.floor(progress.percentage ?? 0);
+      if (percentage < 100 && percentage > worldProgress) {
+        worldProgress = percentage;
+        log(`world download ${percentage}%`);
+      }
+    },
+  }, 'world');
+  worldModel = { id };
+  log(`world model loaded: ${id}`);
+  return id;
+}
+
+async function worldWalk(request) {
+  if (typeof request.image !== 'string' || !request.image.trim()) {
+    throw new Error('world_walk requires a first-frame image path');
+  }
+  if (typeof request.prompt !== 'string' || !request.prompt.trim()) {
+    throw new Error('world_walk requires a non-empty prompt');
+  }
+  if (typeof request.outputDir !== 'string' || !request.outputDir.trim()) {
+    throw new Error('world_walk requires an outputDir path');
+  }
+  const width = Number.isInteger(request.width) ? request.width : 832;
+  const height = Number.isInteger(request.height) ? request.height : 480;
+  const seed = Number.isFinite(request.seed) ? request.seed : 42;
+  const tape = Array.isArray(request.tape) && request.tape.length ? request.tape : [['W'], ['W', 'L'], ['W']];
+  const modelId = await ensureWorld(seed);
+  mkdirSync(request.outputDir, { recursive: true });
+  const creation = worldCreateScene({
+    modelId,
+    prompt: request.prompt,
+    image: new Uint8Array(readFileSync(request.image)),
+    width,
+    height,
+    returnPack: false,
+  });
+  await creation.stats;
+  let frameNumber = 0;
+  for (const keys of tape) {
+    const step = worldStep({ modelId, keys });
+    for await (const frame of step.frameStream) {
+      const name = `frame-${String(frameNumber).padStart(4, '0')}.jpg`;
+      writeAtomically(`${request.outputDir}/${name}`, frame);
+      frameNumber += 1;
+    }
+    await step.stats;
+  }
+  if (frameNumber === 0) throw new Error('world_walk produced zero frames');
+  log(`wrote ${frameNumber} world frames to ${request.outputDir}`);
+  return {
+    outputDir: request.outputDir,
+    frames: frameNumber,
+    width,
+    height,
+    profile: 'abot_world_0_5b',
+  };
+}
+
 async function dispatch(request) {
   if (request.op === 'speak') return speak(request);
   if (request.op === 'plate' || request.op === 'image') return plate(request);
   if (request.op === 'animate' || request.op === 'video') return animate(request);
+  if (request.op === 'world_walk') return worldWalk(request);
   if (request.op === 'release') {
     if (request.family === 'speech') await releaseSpeech();
     else if (request.family === 'image') await releaseImage();
     else if (request.family === 'video') await releaseVideo();
+    else if (request.family === 'world') await releaseWorld();
     else {
       await releaseSpeech();
       await releaseImage();
       await releaseVideo();
+      await releaseWorld();
     }
     return { released: request.family || 'all' };
   }
@@ -336,6 +436,7 @@ rl.on('close', async () => {
     await releaseSpeech();
     await releaseImage();
     await releaseVideo();
+    await releaseWorld();
     await closeQvac();
   } finally {
     process.exit(0);

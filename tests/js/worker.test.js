@@ -470,3 +470,123 @@ test('optional beat.video is origin-bound, prefix-checked, and preserved in emer
   );
   assert.ok(bucket.objects.has('keep/edition-v1/beat-0.mp4'));
 });
+
+
+test('studio upload routes stay separate from editions/ and coordinator schedules cross-room transitions', async () => {
+  const bucket = new FakeR2();
+  const ctx = context();
+  const coordinator = new ChannelCoordinator(ctx, coordinatorEnv(bucket));
+  const env = {
+    MEDIA: bucket,
+    PUBLISH_TOKEN: TEST_TOKEN,
+    SITE_ORIGIN: TEST_ORIGIN,
+    CHANNEL: {
+      idFromName: () => 'primary',
+      get: () => ({
+        fetch: (input, init) => coordinator.fetch(new Request(input, { duplex: 'half', ...init })),
+      }),
+    },
+  };
+
+  // Ordinary edition uploader still rejects keep/studio/ keys.
+  const wrongRoute = await worker.fetch(new Request('https://channel.test/api/media/keep/studio/v1/a.mp4', {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${TEST_TOKEN}`, 'Content-Length': '3' },
+    body: 'mp4',
+  }), env);
+  assert.equal(wrongRoute.status, 400);
+
+  // Dedicated studio media upload writes immutably under keep/studio/<version>/.
+  const up = await worker.fetch(new Request('https://channel.test/api/studio/media/v1/pairs/desk-to-technology.mp4', {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${TEST_TOKEN}`,
+      'Content-Type': 'video/mp4',
+      'Content-Length': '4',
+      'X-Content-SHA256': 'sha-mp4',
+    },
+    body: 'mp4!',
+  }), env);
+  assert.equal(up.status, 200);
+  assert.equal((await up.json()).url, 'https://channel.test/media/keep/studio/v1/pairs/desk-to-technology.mp4');
+
+  // Manifest rejects cross-origin URLs.
+  const badManifest = await worker.fetch(new Request('https://channel.test/api/studio/manifest', {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${TEST_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      version: 'v1',
+      transitions: {
+        'desk->technology': {
+          from: 'desk',
+          to: 'technology',
+          duration: 5,
+          video: 'https://evil.test/media/keep/studio/v1/pairs/desk-to-technology.mp4',
+        },
+      },
+    }),
+  }), env);
+  assert.equal(badManifest.status, 400);
+
+  // Valid manifest publishes and notifies coordinator.
+  const goodManifest = {
+    version: 'v1',
+    defaultDuration: 4,
+    rooms: {
+      desk: { still: 'https://channel.test/media/keep/studio/v1/stills/desk.webp' },
+      technology: { still: 'https://channel.test/media/keep/studio/v1/stills/technology.webp' },
+    },
+    transitions: {
+      'desk->technology': {
+        from: 'desk',
+        to: 'technology',
+        duration: 5,
+        video: 'https://channel.test/media/keep/studio/v1/pairs/desk-to-technology.mp4',
+        still: 'https://channel.test/media/keep/studio/v1/stills/technology.webp',
+      },
+    },
+  };
+  const okManifest = await worker.fetch(new Request('https://channel.test/api/studio/manifest', {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${TEST_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(goodManifest),
+  }), env);
+  assert.equal(okManifest.status, 200);
+
+  // Schedule desk -> technology handoff and verify transition slot timing.
+  seedEdition(bucket, 'desk-1');
+  seedEdition(bucket, 'tech-1');
+  const origNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  Date.now = () => fakeNow;
+  try {
+    const desk = { ...descriptor('desk-1'), room: 'desk', pulse: 'top-20' };
+    desk.channels.en.duration = 10;
+    assert.equal((await coordinator.fetch(publishRequest(desk))).status, 200);
+
+    fakeNow += 3000;
+    const tech = { ...descriptor('tech-1'), room: 'technology', pulse: 'robotics' };
+    tech.channels.en.duration = 10;
+    assert.equal((await coordinator.fetch(publishRequest(tech))).status, 200);
+
+    // Mid-transition (at +12s: transition is [10s, 15s]).
+    fakeNow = 1_700_000_000_000 + 12000;
+    const mid = await (await coordinator.fetch(new Request('https://coordinator/channel?view=status'))).json();
+    assert.equal(mid.generation, 'desk-1');
+    assert.equal(mid.replay, false);
+    assert.equal(mid.transition.active, true);
+    assert.equal(mid.transition.position, 2);
+    assert.equal(mid.transition.remaining, 3);
+    assert.equal(mid.next.in, 3);
+    assert.equal(mid.next.transitionIn, 0);
+
+    // At narrationStart (+15s), tech-1 airs cleanly.
+    fakeNow = 1_700_000_000_000 + 15000;
+    const after = await (await coordinator.fetch(new Request('https://coordinator/channel?view=status'))).json();
+    assert.equal(after.generation, 'tech-1');
+    assert.equal(after.transition, null);
+    assert.equal(after.replay, false);
+  } finally {
+    Date.now = origNow;
+  }
+});

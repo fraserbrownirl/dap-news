@@ -26,12 +26,22 @@ def bundle_duration(bundle: dict) -> float:
 
 
 class ChannelState:
-    def __init__(self, checkpoint_path: str | Path | None = None):
+    def __init__(
+        self,
+        checkpoint_path: str | Path | None = None,
+        studio_manifest: dict | None = None,
+    ):
         self.lock = threading.RLock()
         self.current = None
         self.pending = None
         self.media = {}
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
+        self.studio_manifest = studio_manifest
+
+    def set_studio_manifest(self, manifest: dict | None) -> None:
+        with self.lock:
+            self.studio_manifest = manifest
+            self._refresh_media()
 
     def _refresh_media(self) -> None:
         media = {}
@@ -39,7 +49,38 @@ class ChannelState:
             media.update(self.current["bundle"].get("media") or {})
         if self.pending:
             media.update(self.pending["bundle"].get("media") or {})
+        if self.studio_manifest:
+            media.update(self.studio_manifest.get("media") or {})
         self.media = media
+
+    @staticmethod
+    def _bundle_room(bundle: dict) -> str:
+        if bundle.get("room"):
+            return str(bundle["room"]).strip().lower()
+        story = bundle.get("story") or {}
+        if story.get("room"):
+            return str(story["room"]).strip().lower()
+        timeline = bundle.get("timeline") or {}
+        return str(timeline.get("room") or "").strip().lower()
+
+    def _resolve_transition(self, from_room: str, to_room: str) -> dict | None:
+        if not self.studio_manifest or not from_room or not to_room or from_room == to_room:
+            return None
+        transitions = self.studio_manifest.get("transitions") or {}
+        rooms = self.studio_manifest.get("rooms") or {}
+        entry = transitions.get(f"{from_room}->{to_room}")
+        still = (entry or {}).get("still") or (rooms.get(to_room) or {}).get("still")
+        video = (entry or {}).get("video")
+        duration = float((entry or {}).get("duration") or self.studio_manifest.get("defaultDuration") or 0)
+        if duration <= 0 or (not video and not still):
+            return None
+        return {
+            "from": from_room,
+            "to": to_room,
+            "duration": duration,
+            "video": video,
+            "still": still,
+        }
 
     def publish(self, bundle: dict, generation: str, now: datetime) -> None:
         with self.lock:
@@ -51,10 +92,22 @@ class ChannelState:
                     "replay_count": 0,
                 }
             else:
+                transition_start = self._cycle_end(self.current, now)
+                from_room = self._bundle_room(self.current["bundle"])
+                to_room = self._bundle_room(bundle)
+                transition = self._resolve_transition(from_room, to_room)
+                narration_start = (
+                    transition_start + timedelta(seconds=transition["duration"])
+                    if transition
+                    else transition_start
+                )
                 self.pending = {
                     "bundle": bundle,
                     "generation": generation,
-                    "available": self._cycle_end(self.current, now),
+                    "transition_start": transition_start,
+                    "narration_start": narration_start,
+                    "available": narration_start,
+                    "transition": transition,
                 }
             self._refresh_media()
             self._checkpoint()
@@ -93,7 +146,13 @@ class ChannelState:
             current = self.current
             duration = bundle_duration(current["bundle"])
             elapsed = (now - current["started"]).total_seconds()
-            if elapsed >= duration:
+            in_transition = bool(
+                self.pending
+                and self.pending.get("transition")
+                and now >= self.pending.get("transition_start", self.pending["available"])
+                and now < self.pending["available"]
+            )
+            if not in_transition and elapsed >= duration:
                 cycles = int(elapsed // duration)
                 current["started"] += timedelta(seconds=cycles * duration)
                 current["replay_count"] += cycles
@@ -102,12 +161,43 @@ class ChannelState:
             bundle = current["bundle"]
             response = dict(bundle)
             response["media"] = self.media
+            next_info = None
+            active_transition = None
+            if self.pending:
+                t_start = self.pending.get("transition_start", self.pending["available"])
+                n_start = self.pending.get("narration_start", self.pending["available"])
+                t_spec = self.pending.get("transition")
+                next_info = {
+                    "generation": self.pending["generation"],
+                    "room": self._bundle_room(self.pending["bundle"]),
+                    "pulse": self.pending["bundle"].get("pulse"),
+                    "in": max(0.0, (n_start - now).total_seconds()),
+                    "transitionStart": int(t_start.timestamp() * 1000),
+                    "narrationStart": int(n_start.timestamp() * 1000),
+                    "transitionIn": max(0.0, (t_start - now).total_seconds()),
+                }
+                if in_transition and t_spec:
+                    active_transition = {
+                        "active": True,
+                        "from": t_spec["from"],
+                        "to": t_spec["to"],
+                        "generation": self.pending["generation"],
+                        "started": int(t_start.timestamp() * 1000),
+                        "narrationStart": int(n_start.timestamp() * 1000),
+                        "duration": t_spec["duration"],
+                        "position": max(0.0, (now - t_start).total_seconds()),
+                        "remaining": max(0.0, (n_start - now).total_seconds()),
+                        "video": t_spec.get("video"),
+                        "still": t_spec.get("still"),
+                    }
             response.update(
                 {
                     "generation": current["generation"],
-                    "position": max(0.0, elapsed),
+                    "position": min(duration, max(0.0, elapsed)) if in_transition else max(0.0, elapsed),
                     "replay": current["replay_count"] > 0,
                     "status": "live",
+                    "next": next_info,
+                    "transition": active_transition,
                 }
             )
             return response
@@ -135,6 +225,12 @@ class ChannelState:
                 {
                     **self.pending,
                     "available": self.pending["available"].isoformat(),
+                    "transition_start": self.pending.get(
+                        "transition_start", self.pending["available"]
+                    ).isoformat(),
+                    "narration_start": self.pending.get(
+                        "narration_start", self.pending["available"]
+                    ).isoformat(),
                 }
                 if self.pending
                 else None
@@ -154,6 +250,12 @@ class ChannelState:
         pending = data.get("pending")
         if pending:
             pending["available"] = datetime.fromisoformat(pending["available"])
+            pending["transition_start"] = datetime.fromisoformat(
+                pending.get("transition_start", pending["available"].isoformat())
+            )
+            pending["narration_start"] = datetime.fromisoformat(
+                pending.get("narration_start", pending["available"].isoformat())
+            )
         self.current = current
         self.pending = pending
         self._refresh_media()
