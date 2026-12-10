@@ -381,6 +381,7 @@ async function worldWalk(request) {
   if (frameNumber === 0) throw new Error('world_walk produced zero frames');
   log(`wrote ${frameNumber} world frames to ${request.outputDir}`);
   return {
+    path: request.outputDir,
     outputDir: request.outputDir,
     frames: frameNumber,
     width,
