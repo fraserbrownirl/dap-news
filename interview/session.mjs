@@ -147,10 +147,10 @@ export async function createQvacRuntime() {
       });
       const llmModelId = await sdk.loadModel({
         modelSrc: sdk[profile.sdkKey],
+        modelType: 'llm',
         modelConfig: {
           ctxSize: profile.ctxSize,
-          gpuLayers: 99,
-          threads: 4,
+          flashAttention: 'on',
         },
       });
       const ttsModelId = await sdk.loadModel({
@@ -174,15 +174,19 @@ export async function createQvacRuntime() {
     async openAsrStream(asrModelId) {
       return sdk.transcribeStream({ modelId: asrModelId });
     },
-    startCompletion({ modelId, history, profile }) {
-      const isQwen = profile.id.startsWith('qwen');
+    startCompletion({ modelId, history }) {
       return sdk.completion({
         modelId,
         history,
         stream: true,
-        ...(isQwen ? { chatTemplateKwargs: { enable_thinking: false } } : {}),
-        maxTokens: 160,
-        temperature: 0.5,
+        captureThinking: false,
+        generationParams: {
+          temperature: 0.5,
+          topK: 40,
+          topP: 0.9,
+          predict: 120,
+          reasoningBudget: 0,
+        },
       });
     },
     synthesize({ modelId, text }) {
