@@ -144,3 +144,43 @@ def test_public_verification_uses_range_total_when_head_length_is_absent():
     )
     publisher._verify("https://staging.example/media/editions/g/edition.json", 1113)
     assert calls == ["HEAD", "GET"]
+
+
+def test_publisher_uploads_verifies_and_rewrites_optional_beat_video(tmp_path):
+    content_types = {}
+    sizes = {}
+
+    def handler(request):
+        if request.method == "PUT":
+            name = request.url.path.rsplit("/", 1)[-1]
+            content_types[name] = request.headers.get("Content-Type")
+            sizes[name] = len(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "key": "k",
+                    "url": f"{request.url.scheme}://{request.url.host}/media/{request.url.path.split('/api/media/')[1]}",
+                },
+            )
+        if request.method == "HEAD":
+            name = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(200, headers={"Content-Length": str(sizes[name])})
+        return httpx.Response(200, json={"ok": True})
+
+    source = bundle(tmp_path)
+    clip = tmp_path / "beat0.mp4"
+    clip.write_bytes(b"mp4-data")
+    source["media"]["media/beat0.mp4"] = str(clip)
+    for timeline in source["channels"].values():
+        timeline["beats"][0]["video"] = "media/beat0.mp4"
+
+    publisher = CloudflarePublisher(
+        "https://staging.example", "secret", transport=httpx.MockTransport(handler)
+    )
+    remote = publisher.publish(source, "generation-video")
+    assert content_types["beat0.mp4"] == "video/mp4"
+    for timeline in remote["channels"].values():
+        assert timeline["beats"][0]["video"] == (
+            "https://staging.example/media/editions/generation-video/beat0.mp4"
+        )
+        assert "video" not in timeline["beats"][1]

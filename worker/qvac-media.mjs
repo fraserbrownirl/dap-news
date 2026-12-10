@@ -1,7 +1,8 @@
 import readline from 'node:readline';
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
+  CLIP_VISION_H,
   close as closeQvac,
   diffusion,
   FLUX_2_KLEIN_4B_Q4_0,
@@ -10,7 +11,11 @@ import {
   QWEN3_4B_Q4_K_M,
   textToSpeech,
   TTS_MULTILINGUAL_SUPERTONIC3_Q8_0,
+  UMT5_XXL_FP16,
   unloadModel,
+  video,
+  WAN2_1_I2V_14B_480P_Q4_K_M,
+  WAN_2_1_COMFYUI_REPACKAGED_VAE,
 } from '@qvac/sdk';
 
 function createWavHeader(dataLength, sampleRate) {
@@ -69,8 +74,10 @@ async function loadOnceMore(options, family) {
 
 let speechModel = null;
 let imageModel = null;
+let videoModel = null;
 let speechProgress = -1;
 let imageProgress = -1;
+let videoProgress = -1;
 
 async function releaseSpeech() {
   if (!speechModel) return;
@@ -89,6 +96,16 @@ async function releaseImage() {
     await unloadModel({ modelId: loaded.id, clearStorage: false });
   } finally {
     imageModel = null;
+  }
+}
+
+async function releaseVideo() {
+  if (!videoModel) return;
+  const loaded = videoModel;
+  try {
+    await unloadModel({ modelId: loaded.id, clearStorage: false });
+  } finally {
+    videoModel = null;
   }
 }
 
@@ -202,15 +219,91 @@ async function plate(request) {
   return { path: request.output, profile: 'flux_2_klein_4b' };
 }
 
+async function ensureVideo() {
+  if (videoModel) return videoModel.id;
+  await releaseSpeech();
+  await releaseImage();
+  const id = await loadOnceMore({
+    modelSrc: WAN2_1_I2V_14B_480P_Q4_K_M,
+    modelType: 'sdcpp-generation',
+    modelConfig: {
+      mode: 'video',
+      device: 'gpu',
+      threads: 4,
+      t5XxlModelSrc: UMT5_XXL_FP16,
+      vaeModelSrc: WAN_2_1_COMFYUI_REPACKAGED_VAE,
+      clipVisionModelSrc: CLIP_VISION_H,
+      diffusionFlashAttention: true,
+      offloadToCpu: true,
+      paramsBackend: 'vae=cpu',
+      vaeTiling: true,
+    },
+    onProgress: (progress) => {
+      const percentage = Math.floor(progress.percentage ?? 0);
+      if (percentage < 100 && percentage > videoProgress) {
+        videoProgress = percentage;
+        log(`video download ${percentage}%`);
+      }
+    },
+  }, 'video');
+  videoModel = { id };
+  log(`video model loaded: ${id}`);
+  return id;
+}
+
+async function animate(request) {
+  if (typeof request.image !== 'string' || !request.image.trim()) {
+    throw new Error('animate requires an init image path');
+  }
+  if (typeof request.prompt !== 'string' || !request.prompt.trim()) {
+    throw new Error('animate requires a non-empty prompt');
+  }
+  if (typeof request.output !== 'string' || !request.output.trim()) {
+    throw new Error('animate requires an output path');
+  }
+  const modelId = await ensureVideo();
+  const initImage = new Uint8Array(readFileSync(request.image));
+  const frames = Number.isInteger(request.frames) ? request.frames : 49;
+  const fps = Number.isInteger(request.fps) ? request.fps : 16;
+  const width = Number.isInteger(request.width) ? request.width : 832;
+  const height = Number.isInteger(request.height) ? request.height : 480;
+  const steps = Number.isInteger(request.steps) ? request.steps : 20;
+  const run = video({
+    modelId,
+    mode: 'img2vid',
+    prompt: request.prompt,
+    initImage,
+    negativePrompt: 'blurry, distorted, low quality, jittery, text, captions, watermark',
+    width,
+    height,
+    videoFrames: frames,
+    fps,
+    steps,
+    strength: 0.85,
+    flowShift: 3.0,
+    cfgScale: 6.0,
+    seed: Number.isFinite(request.seed) ? request.seed : 42,
+    vaeTiling: true,
+  });
+  const outputs = await run.outputs;
+  if (!outputs?.length || !outputs[0]?.length) throw new Error('video generation returned no output');
+  writeAtomically(request.output, outputs[0]);
+  log(`wrote ${request.output} (${frames} frames @ ${fps} fps)`);
+  return { path: request.output, profile: 'wan_2_1_i2v_14b', frames, fps };
+}
+
 async function dispatch(request) {
   if (request.op === 'speak') return speak(request);
   if (request.op === 'plate' || request.op === 'image') return plate(request);
+  if (request.op === 'animate' || request.op === 'video') return animate(request);
   if (request.op === 'release') {
     if (request.family === 'speech') await releaseSpeech();
     else if (request.family === 'image') await releaseImage();
+    else if (request.family === 'video') await releaseVideo();
     else {
       await releaseSpeech();
       await releaseImage();
+      await releaseVideo();
     }
     return { released: request.family || 'all' };
   }
@@ -242,6 +335,7 @@ rl.on('close', async () => {
   try {
     await releaseSpeech();
     await releaseImage();
+    await releaseVideo();
     await closeQvac();
   } finally {
     process.exit(0);

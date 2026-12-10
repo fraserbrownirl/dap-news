@@ -441,3 +441,32 @@ test('public media serves editions/keep with single GET and hides internal prefi
   const hidden = await worker.fetch(new Request('https://channel.test/media/recovery/state.json'), env);
   assert.equal(hidden.status, 404);
 });
+
+
+test('optional beat.video is origin-bound, prefix-checked, and preserved in emergency copy', async () => {
+  const bucket = new FakeR2();
+  seedEdition(bucket, 'edition-v1');
+  bucket.seed('editions/edition-v1/beat-0.mp4', 'mp4-bytes', 'video/mp4');
+  const coordinator = new ChannelCoordinator(context(), coordinatorEnv(bucket));
+
+  // Cross-origin beat.video is rejected.
+  const crossOrigin = descriptor('edition-v1');
+  crossOrigin.channels.en.beats[0].video = 'https://evil.test/media/editions/edition-v1/beat-0.mp4';
+  assert.equal((await coordinator.fetch(publishRequest(crossOrigin))).status, 400);
+
+  // Wrong-generation beat.video is rejected.
+  const wrongGen = descriptor('edition-v1');
+  wrongGen.channels.en.beats[0].video = 'https://channel.test/media/editions/other/beat-0.mp4';
+  assert.equal((await coordinator.fetch(publishRequest(wrongGen))).status, 400);
+
+  // Valid in-generation beat.video is accepted and copied into permanent emergency storage.
+  const valid = descriptor('edition-v1');
+  valid.channels.en.beats[0].video = 'https://channel.test/media/editions/edition-v1/beat-0.mp4';
+  assert.equal((await coordinator.fetch(publishRequest(valid))).status, 200);
+  const emergency = JSON.parse(new TextDecoder().decode(bucket.objects.get('recovery/emergency.json').bytes));
+  assert.equal(
+    emergency.channels.en.beats[0].video,
+    'https://channel.test/media/keep/edition-v1/beat-0.mp4',
+  );
+  assert.ok(bucket.objects.has('keep/edition-v1/beat-0.mp4'));
+});

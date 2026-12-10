@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from .broadcast import (
+    animate_beats,
     build_preview_bundle,
     combine_story_bundles,
     concatenate_wavs,
@@ -137,6 +138,7 @@ def produce_stories(
     fetch_remote: bool = True,
     follow_links: bool = True,
     prior_sources: dict[str, list[str]] | None = None,
+    animate_beats_limit: int = 0,
 ) -> dict:
     """Produce one multilingual channel from complete stories.
 
@@ -196,12 +198,31 @@ def produce_stories(
             images.append(generate_images(media, documents["en"], assets_dir, fallback, timeout))
         media.request({"op": "release", "family": "image"}, timeout=timeout)
         lap("image_seconds")
+        videos: list[list[Path | None]] = [[None] * len(paths) for paths in images]
+        if animate_beats_limit > 0:
+            remaining = animate_beats_limit
+            videos = []
+            for documents, story_images in zip(story_documents, images):
+                story_videos = animate_beats(
+                    media,
+                    documents["en"],
+                    story_images,
+                    assets_dir,
+                    budget=remaining,
+                    timeout=timeout,
+                )
+                remaining -= sum(1 for clip in story_videos if clip is not None)
+                videos.append(story_videos)
+            media.request({"op": "release", "family": "video"}, timeout=timeout)
+            lap("video_seconds")
     finally:
         media.close()
     timings["images"] = sum(len(paths) for paths in images)
     timings["image_fallbacks"] = sum(
         1 for paths in images for path in paths if path.parent != assets_dir
     )
+    if animate_beats_limit > 0:
+        timings["videos"] = sum(1 for paths in videos for clip in paths if clip is not None)
 
     # Copy any room still fallback into assets_dir so the edition directory is
     # self-contained if load_bundle() reloads it after a restart.
@@ -232,10 +253,15 @@ def produce_stories(
             narration_path.unlink()
         story_bundles = [
             build_preview_bundle(
-                documents[language], durations, story_images, audio_path, story.room
+                documents[language],
+                durations,
+                story_images,
+                audio_path,
+                story.room,
+                video_paths=story_videos,
             )
-            for story, documents, (_paths, durations), story_images in zip(
-                stories, story_documents, narrated[language], images
+            for story, documents, (_paths, durations), story_images, story_videos in zip(
+                stories, story_documents, narrated[language], images, videos
             )
         ]
         channel_bundles[language] = combine_story_bundles(story_bundles, audio_path)

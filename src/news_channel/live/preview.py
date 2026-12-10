@@ -34,6 +34,7 @@ _CONTENT_TYPES = {
     ".json": "application/json; charset=utf-8",
     ".wav": "audio/wav",
     ".m4a": "audio/mp4",
+    ".mp4": "video/mp4",
     ".png": "image/png",
     ".webp": "image/webp",
     ".jpg": "image/jpeg",
@@ -106,8 +107,10 @@ def load_bundle(directory: str | Path) -> dict:
     timelines = list(channel["channels"].values()) if channel else [timeline]
     for item in timelines:
         for beat in item["beats"]:
-            for key in ("audio", "image"):
-                url = beat[key]
+            for key in ("audio", "image", "video"):
+                url = beat.get(key)
+                if not url:
+                    continue
                 name = Path(url).name
                 candidate = root / name
                 if not candidate.is_file() and key == "image":

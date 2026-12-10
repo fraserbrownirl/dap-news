@@ -123,16 +123,48 @@
     el("plate").classList.remove("entering");
   }
 
-  function showImage(src, caption) {
+  function hideClip() {
+    const clip = el("plateVideo");
+    if (!clip) return;
+    clip.pause();
+    clip.hidden = true;
+    if (clip.getAttribute("src")) {
+      clip.removeAttribute("src");
+      clip.load();
+    }
+  }
+
+  function syncClipPlayback() {
+    const clip = el("plateVideo");
+    if (!clip || clip.hidden || !clip.getAttribute("src")) return;
+    if (audio.paused) clip.pause();
+    else clip.play().catch(() => {});
+  }
+
+  function showImage(src, caption, videoSrc = null) {
     const plate = el("plate");
     plate.alt = caption || "";
     const previous = plate.getAttribute("src");
-    if (previous === src) return;
-    if (previous && !reducedMotion()) {
-      el("platePrev").src = previous;
-      plate.classList.add("entering");
+    if (previous !== src) {
+      if (previous && !reducedMotion()) {
+        el("platePrev").src = previous;
+        plate.classList.add("entering");
+      }
+      plate.src = src;
     }
-    plate.src = src;
+    const clip = el("plateVideo");
+    if (!clip) return;
+    if (videoSrc && !reducedMotion()) {
+      clip.poster = src || "";
+      if (clip.getAttribute("src") !== videoSrc) {
+        clip.src = videoSrc;
+        clip.load();
+      }
+      clip.hidden = false;
+      syncClipPlayback();
+    } else {
+      hideClip();
+    }
   }
 
   function wordCount(text) {
@@ -243,7 +275,7 @@
     if (currentBeat && blocks[currentBeat]) blocks[currentBeat].classList.remove("active");
     if (currentBeat !== beat.id) {
       currentBeat = beat.id;
-      showImage(beat.image, story.caption);
+      showImage(beat.image, story.caption, beat.video || null);
       const next = timeline.beats[timeline.beats.indexOf(beat) + 1];
       if (next) {
         const preload = new Image();
@@ -520,8 +552,8 @@
     frameId = 0;
   }
 
-  audio.addEventListener("play", () => { playIntent = true; clearError(); updateControls(); startLoop(); });
-  audio.addEventListener("pause", () => { stopLoop(); updateControls(); });
+  audio.addEventListener("play", () => { playIntent = true; clearError(); updateControls(); startLoop(); syncClipPlayback(); });
+  audio.addEventListener("pause", () => { stopLoop(); updateControls(); syncClipPlayback(); });
   ["timeupdate", "seeked", "play", "pause", "loadedmetadata"].forEach((event) => {
     audio.addEventListener(event, sync);
   });
@@ -597,6 +629,7 @@
   });
   el("plate").addEventListener("load", () => requestAnimationFrame(settlePlate));
   el("plate").addEventListener("error", settlePlate);
+  el("plateVideo")?.addEventListener("error", hideClip);
   document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMenu(true); });
   document.addEventListener("click", (event) => {
     if (!event.target.closest(".languages")) closeMenu();

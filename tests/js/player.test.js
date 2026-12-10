@@ -340,3 +340,50 @@ test('source link and author update per chunk across post, linked page, and also
   assert.equal(source.getAttribute('href'), 'https://x.com/a16z/status/200');
   assert.equal(source.querySelector('use').getAttribute('href'), '#dap-x');
 });
+
+
+test('optional beat video loops in sync with narration, survives language switch, and falls back to still', async () => {
+  const app = await boot();
+  const { document } = app.window;
+  const audio = document.getElementById('audio');
+  const video = document.getElementById('plateVideo');
+  const plate = document.getElementById('plate');
+
+  const next = channel('generation-video');
+  next.channels.en.beats[0].video = 'https://media.test/beat0.mp4';
+  next.channels.es.beats[0].video = 'https://media.test/beat0.mp4';
+  next.position = 2;
+  app.setData(next);
+  await app.timers.at(-1).callback();
+  await settle();
+
+  assert.equal(plate.src, 'https://media.test/first.png');
+  assert.equal(video.hidden, false);
+  assert.equal(video.src, 'https://media.test/beat0.mp4');
+  assert.equal(video.paused, false);
+
+  // Pausing audio pauses the clip; resuming plays it again.
+  document.getElementById('play').click();
+  await settle();
+  assert.equal(video.paused, true);
+  document.getElementById('play').click();
+  await settle();
+  assert.equal(video.paused, false);
+
+  // Language switch keeps the shared clip attached.
+  document.querySelector('#langMenu [data-value="es"]').click();
+  await settle();
+  assert.equal(video.hidden, false);
+  assert.equal(video.src, 'https://media.test/beat0.mp4');
+
+  // Video error hides the clip and leaves the still visible.
+  video.dispatchEvent(new app.window.Event('error'));
+  assert.equal(video.hidden, true);
+  assert.equal(plate.src, 'https://media.test/first.png');
+
+  // Moving to beat 1 (no video) keeps clip hidden and swaps still (es beat 0 ends at 20s).
+  audio.currentTime = 22;
+  audio.dispatchEvent(new app.window.Event('timeupdate'));
+  assert.equal(video.hidden, true);
+  assert.equal(plate.src, 'https://media.test/second.png');
+});

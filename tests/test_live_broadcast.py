@@ -8,8 +8,10 @@ import pytest
 from news_channel.live.broadcast import (
     IMAGE_STEPS,
     IMAGE_STYLE,
+    animate_beats,
     build_preview_bundle,
     encode_aac,
+    encode_h264_mp4,
     encode_webp,
     generate_images,
     image_seed,
@@ -43,10 +45,12 @@ def write_wav(path: Path, samples: int, sample_rate: int = 24000) -> None:
 
 
 class FakeMedia:
-    def __init__(self, fail_plate=()):
+    def __init__(self, fail_plate=(), fail_animate=()):
         self.requests = []
         self.fail_plate = set(fail_plate)
+        self.fail_animate = set(fail_animate)
         self.plate_count = 0
+        self.animate_count = 0
 
     def request(self, payload, timeout=None):
         self.requests.append(payload)
@@ -86,6 +90,15 @@ class FakeMedia:
             path = Path(payload["output"])
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"png")
+            return {"ok": True, "result": {"path": str(path)}}
+        if op == "animate":
+            index = self.animate_count
+            self.animate_count += 1
+            if index in self.fail_animate:
+                raise WorkerError("simulated video failure")
+            path = Path(payload["output"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"avi-bytes")
             return {"ok": True, "result": {"path": str(path)}}
         if op == "release":
             return {"ok": True, "result": {"released": payload["family"]}}
@@ -324,3 +337,112 @@ def test_fallback_still_is_copied_so_load_bundle_succeeds_after_restart(tmp_path
     for local_path in reloaded["media"].values():
         assert Path(local_path).is_file(), f"missing reloaded media: {local_path}"
     assert (tmp_path / "technology.jpg").is_file()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
+def test_encode_h264_mp4_produces_silent_faststart_mp4(tmp_path):
+    raw = tmp_path / "raw.avi"
+    subprocess.run(
+        [
+            shutil.which("ffmpeg"),
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x96:duration=1:rate=8",
+            "-c:v",
+            "mjpeg",
+            str(raw),
+        ],
+        check=True,
+    )
+    encoded = encode_h264_mp4(raw, tmp_path / "clip.mp4")
+    assert encoded == tmp_path / "clip.mp4"
+    assert encoded.stat().st_size > 0
+    assert not list(tmp_path.glob("*.part"))
+    if shutil.which("ffprobe"):
+        streams = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "csv=p=0", encoded],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        assert "h264" in streams
+        assert "audio" not in streams
+
+
+def test_animate_beats_respects_budget_caches_and_falls_back_on_error(tmp_path, monkeypatch):
+    from news_channel.live import broadcast
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    still0 = assets / "b0.png"
+    still1 = assets / "b1.png"
+    fallback = tmp_path / "technology.jpg"
+    for p in (still0, still1, fallback):
+        p.write_bytes(b"png")
+
+    def fake_encode(raw_video: Path, output: Path) -> Path:
+        output.write_bytes(b"mp4-bytes")
+        return output
+
+    monkeypatch.setattr(broadcast, "encode_h264_mp4", fake_encode)
+
+    # Budget caps animation to first beat; second beat stays still-only.
+    media = FakeMedia()
+    clips = animate_beats(media, document(), [still0, still1], assets, budget=1)
+    assert clips[0] is not None and clips[0].suffix == ".mp4" and clips[0].is_file()
+    assert clips[1] is None
+    assert [r["op"] for r in media.requests] == ["animate"]
+
+    # Second call reuses content-hashed MP4 without calling worker again.
+    again = FakeMedia()
+    assert animate_beats(again, document(), [still0, still1], assets, budget=1) == clips
+    assert again.requests == []
+
+    # Fallback still (outside assets dir) is skipped, and worker errors fall back to None.
+    failing = FakeMedia(fail_animate=[0])
+    failed_clips = animate_beats(failing, document(), [fallback, still1], assets, budget=2)
+    assert failed_clips == [None, None]
+    assert len(failing.requests) == 1
+
+
+def test_producer_animates_beats_after_image_release_and_shares_clips(tmp_path, monkeypatch):
+    from news_channel.live import broadcast
+    from news_channel.live.preview import load_bundle
+    from news_channel.live.producer import produce_stories
+    from news_channel.live.types import Story
+
+    def fake_encode(raw_video: Path, output: Path) -> Path:
+        output.write_bytes(b"mp4-bytes")
+        return output
+
+    monkeypatch.setattr(broadcast, "encode_h264_mp4", fake_encode)
+    media = StartableMedia()
+    story = Story("robotics-04", "Robot", "Summary", "https://example.test/original", room="technology")
+    bundle = produce_stories(
+        [story],
+        tmp_path,
+        ["en", "es", "fr"],
+        text_worker=text_worker(),
+        media_worker=media,
+        animate_beats_limit=1,
+    )
+    channels = bundle["channels"]
+    # Beat 0 gets a shared video across all languages; beat 1 stays still-only.
+    videos_b0 = {c["beats"][0].get("video") for c in channels.values()}
+    assert len(videos_b0) == 1
+    video_url = next(iter(videos_b0))
+    assert video_url and video_url.endswith(".mp4")
+    assert all("video" not in c["beats"][1] for c in channels.values())
+
+    ops = [(r["op"], r.get("family")) for r in media.requests]
+    assert ops.index(("release", "image")) < ops.index(("animate", None))
+    assert ops.index(("animate", None)) < ops.index(("release", "video"))
+
+    reloaded = load_bundle(tmp_path)
+    assert video_url in reloaded["media"]
+    assert Path(reloaded["media"][video_url]).is_file()

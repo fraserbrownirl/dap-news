@@ -21,6 +21,8 @@ def media_type(name: str) -> str:
     # Python guesses audio/mp4a-latm for .m4a and may omit .webp; browsers expect standard types.
     if lower.endswith(".m4a"):
         return "audio/mp4"
+    if lower.endswith(".mp4"):
+        return "video/mp4"
     if lower.endswith(".webp"):
         return "image/webp"
     return mimetypes.guess_type(name)[0] or "application/octet-stream"
@@ -138,6 +140,8 @@ class CloudflarePublisher:
             for beat in timeline["beats"]:
                 beat["audio"] = replacements[beat["audio"]]
                 beat["image"] = replacements[beat["image"]]
+                if beat.get("video"):
+                    beat["video"] = replacements[beat["video"]]
 
         descriptor = {
             "generation": generation,

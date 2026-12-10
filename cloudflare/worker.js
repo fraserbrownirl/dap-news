@@ -150,7 +150,8 @@ function publicationError(body, expectedOrigin) {
       return `${language} needs a positive duration and beats`;
     }
     for (const beat of timeline.beats) {
-      for (const field of ['audio', 'image']) {
+      for (const field of ['audio', 'image', 'video']) {
+        if (field === 'video' && !beat[field]) continue;
         try {
           const url = new URL(beat[field]);
           if (url.origin !== expectedOrigin) return `${field} origin does not match channel`;
@@ -252,9 +253,9 @@ export class ChannelCoordinator {
     const replacements = new Map();
     for (const timeline of Object.values(edition.channels)) {
       for (const beat of timeline.beats) {
-        for (const field of ['audio', 'image']) {
+        for (const field of ['audio', 'image', 'video']) {
           const sourceUrl = beat[field];
-          if (replacements.has(sourceUrl)) continue;
+          if (!sourceUrl || replacements.has(sourceUrl)) continue;
           const sourceKey = mediaKey(new URL(sourceUrl).pathname);
           const source = await this.env.MEDIA.get(sourceKey);
           if (!source) throw new Error(`emergency source missing: ${sourceKey}`);
@@ -297,6 +298,7 @@ export class ChannelCoordinator {
       for (const beat of timeline.beats) {
         beat.audio = replacements.get(beat.audio);
         beat.image = replacements.get(beat.image);
+        if (beat.video) beat.video = replacements.get(beat.video);
       }
     }
     for (const field of ['sourceNotes', 'sourceSnapshot', 'editionDocument']) {

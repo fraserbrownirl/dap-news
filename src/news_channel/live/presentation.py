@@ -11,6 +11,7 @@ def build_timeline(
     images: list[str],
     room: str = "",
     audios: list[str] | None = None,
+    videos: list[str | None] | None = None,
 ) -> dict:
     """Assemble the JSON timeline served to the player.
 
@@ -27,6 +28,8 @@ def build_timeline(
         raise ValueError(f"got {len(images)} images for {len(beats)} beats; every beat needs one")
     if audios is not None and len(audios) != len(beats):
         raise ValueError(f"got {len(audios)} audio URLs for {len(beats)} beats")
+    if videos is not None and len(videos) != len(beats):
+        raise ValueError(f"got {len(videos)} video URLs for {len(beats)} beats")
     for i, d in enumerate(durations):
         if not isinstance(d, (int, float)) or d <= 0:
             raise ValueError(f"beat {i} duration must be a positive number, got {d!r}")
@@ -48,6 +51,8 @@ def build_timeline(
                 entry[field] = beat[field]
         if audios is not None:
             entry["audio"] = audios[i]
+        if videos is not None and videos[i]:
+            entry["video"] = videos[i]
         timeline_beats.append(entry)
         cursor = end
     return {

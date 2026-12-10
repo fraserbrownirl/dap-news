@@ -132,6 +132,7 @@ def run_preview(args) -> int:
             timeout=args.timeout,
             verbatim=getattr(args, "verbatim", True),
             fetch_remote=getattr(args, "fetch_sources", True),
+            animate_beats_limit=getattr(args, "animate_beats", 0),
         )
     except (WorkerError, MediaError, ValueError) as err:
         print(f"error: production failed: {err}", file=sys.stderr)
@@ -200,6 +201,7 @@ def run_air(args, config) -> int:
                 verbatim=getattr(args, "verbatim", True),
                 fetch_remote=getattr(args, "fetch_sources", True),
                 prior_sources=prior_sources,
+                animate_beats_limit=getattr(args, "animate_beats", 0),
             )
             for item in edition.items:
                 urls = [item.url, *item.also]

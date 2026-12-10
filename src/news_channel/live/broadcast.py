@@ -18,11 +18,20 @@ IMAGE_STEPS = 4
 IMAGE_SIZE = 768
 # Viewers download WebP: ~10x smaller than raw 768x768 PNGs with sharp editorial detail.
 IMAGE_QUALITY = 82
+# Optional Wan 2.1 I2V 14B beat animation settings (832x480, 49 frames @ 16 fps).
+VIDEO_WIDTH = 832
+VIDEO_HEIGHT = 480
+VIDEO_FRAMES = 49
+VIDEO_FPS = 16
+VIDEO_STEPS = 20
 # Viewers download AAC: about a tenth of the WAV's size with no audible loss for speech.
 AAC_BITRATE = "64k"
 # The model renders readable lettering poorly, so ask for a wordless scene.
 IMAGE_STYLE = (
     "Single-scene editorial illustration. No headline, caption, title, label, sign or logo text."
+)
+MOTION_STYLE = (
+    "Subtle natural camera drift and gentle subject motion. No text, captions, or flicker."
 )
 
 log = logging.getLogger(__name__)
@@ -44,6 +53,10 @@ def content_key(*parts: object) -> str:
 
 def image_prompt(visual_brief: str) -> str:
     return f"{visual_brief}\n{IMAGE_STYLE}"
+
+
+def motion_prompt(visual_brief: str) -> str:
+    return f"{visual_brief}. {MOTION_STYLE}"
 
 
 def image_seed(beat_id: str) -> int:
@@ -113,6 +126,69 @@ def encode_webp(image: Path, output: Path) -> Path:
         partial.unlink(missing_ok=True)
         log.warning("WebP encoding failed for %s; publishing PNG: %s", image, err)
         return image
+    return output
+
+
+def decode_still_to_png(still: Path, output: Path, width: int, height: int) -> Path:
+    """Decode a WebP beat still into a clean PNG at the target video aspect ratio."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise MediaError("ffmpeg not found; cannot decode WebP still for video")
+    partial = output.with_name(output.name + ".part")
+    vf = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+    command = [
+        ffmpeg,
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(still),
+        "-frames:v",
+        "1",
+        "-vf",
+        vf,
+        "-f",
+        "image2",
+        "-c:v",
+        "png",
+        str(partial),
+    ]
+    try:
+        subprocess.run(command, check=True, capture_output=True, timeout=60)
+        if not partial.is_file() or partial.stat().st_size == 0:
+            raise MediaError("ffmpeg wrote an empty PNG file")
+        partial.replace(output)
+    except (OSError, subprocess.SubprocessError, MediaError) as err:
+        partial.unlink(missing_ok=True)
+        raise MediaError(f"cannot decode still {still} to PNG: {err}") from err
+    return output
+
+
+def encode_h264_mp4(raw_video: Path, output: Path) -> Path | None:
+    """Transcode raw I2V output into a silent faststart H.264 MP4 for browsers.
+
+    Returns ``None`` if ffmpeg is unavailable or fails so the beat falls back
+    cleanly to its still image.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        log.warning("ffmpeg not found; keeping still image instead of animated beat")
+        return None
+    partial = output.with_name(output.name + ".part")
+    command = [ffmpeg, "-nostdin", "-loglevel", "error", "-y", "-i", str(raw_video)]
+    command += ["-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", "main"]
+    command += ["-preset", "fast", "-crf", "23", "-movflags", "+faststart", "-f", "mp4"]
+    command += [str(partial)]
+    try:
+        subprocess.run(command, check=True, capture_output=True, timeout=300)
+        if not partial.is_file() or partial.stat().st_size == 0:
+            raise MediaError("ffmpeg wrote an empty MP4 file")
+        partial.replace(output)
+    except (OSError, subprocess.SubprocessError, MediaError) as err:
+        partial.unlink(missing_ok=True)
+        log.warning("H.264 encoding failed for %s; falling back to still: %s", raw_video, err)
+        return None
     return output
 
 
@@ -238,16 +314,99 @@ def generate_images(
     return images
 
 
+def animate_beats(
+    media_worker,
+    document: BroadcastDocument,
+    image_paths: list[Path],
+    assets_dir: Path,
+    *,
+    budget: int | None = None,
+    timeout: float | None = None,
+) -> list[Path | None]:
+    """Optionally animate generated beat stills via QVAC image-to-video.
+
+    Clips are content-hashed silent H.264 MP4s shared across languages. Any
+    fallback still, failure, or beat beyond ``budget`` returns ``None`` so the
+    still remains poster and fallback.
+    """
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    clips: list[Path | None] = []
+    remaining = budget
+    for beat, still in zip(document.beats, image_paths):
+        if remaining is not None and remaining <= 0:
+            clips.append(None)
+            continue
+        # Only animate beats with a generated still (skip fallback room stills).
+        if still.parent != assets_dir or not still.is_file():
+            clips.append(None)
+            continue
+        prompt = motion_prompt(beat.visual_brief)
+        key = content_key(
+            still.name, prompt, VIDEO_FRAMES, VIDEO_FPS, VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_STEPS
+        )
+        mp4_path = assets_dir / f"{beat.id}-{key}.mp4"
+        if mp4_path.is_file() and mp4_path.stat().st_size > 0:
+            clips.append(mp4_path)
+            if remaining is not None:
+                remaining -= 1
+            continue
+        raw_path = assets_dir / f"{beat.id}-{key}.avi"
+        temp_png: Path | None = None
+        try:
+            init_image = still
+            if still.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
+                temp_png = assets_dir / f"{beat.id}-{key}.init.png"
+                init_image = decode_still_to_png(still, temp_png, VIDEO_WIDTH, VIDEO_HEIGHT)
+            response = media_worker.request(
+                {
+                    "op": "animate",
+                    "image": str(init_image),
+                    "prompt": prompt,
+                    "output": str(raw_path),
+                    "width": VIDEO_WIDTH,
+                    "height": VIDEO_HEIGHT,
+                    "frames": VIDEO_FRAMES,
+                    "fps": VIDEO_FPS,
+                    "steps": VIDEO_STEPS,
+                    "seed": image_seed(beat.id),
+                },
+                timeout=timeout,
+            )
+            produced = Path(response["result"]["path"])
+            if not produced.is_file() or produced.stat().st_size == 0:
+                raise MediaError("video worker returned an empty or missing file")
+            encoded = encode_h264_mp4(produced, mp4_path)
+            produced.unlink(missing_ok=True)
+            clips.append(encoded)
+            if encoded is not None and remaining is not None:
+                remaining -= 1
+        except (WorkerError, MediaError):
+            raw_path.unlink(missing_ok=True)
+            clips.append(None)
+        finally:
+            if temp_png is not None:
+                temp_png.unlink(missing_ok=True)
+    return clips
+
+
 def build_preview_bundle(
     document: BroadcastDocument,
     durations: list[float],
     image_paths: list[Path],
     narration_path: Path,
     room: str = "",
+    video_paths: list[Path | None] | None = None,
 ) -> dict:
     if len(image_paths) != len(durations):
         raise ValueError("every beat needs an image path")
+    if video_paths is not None and len(video_paths) != len(durations):
+        raise ValueError("video_paths length must match beats")
     image_urls = [f"media/{path.name}" for path in image_paths]
+    video_urls = (
+        [f"media/{path.name}" if path is not None else None for path in video_paths]
+        if video_paths is not None
+        else None
+    )
     audio_url = f"media/{narration_path.name}"
     timeline = build_timeline(
         document.to_dict(),
@@ -255,10 +414,15 @@ def build_preview_bundle(
         images=image_urls,
         room=room,
         audios=[audio_url] * len(durations),
+        videos=video_urls,
     )
     timeline["url"] = document.url
     media = {audio_url: str(narration_path)}
     media.update({url: str(path) for url, path in zip(image_urls, image_paths)})
+    if video_paths and video_urls:
+        for url, path in zip(video_urls, video_paths):
+            if url and path is not None:
+                media[url] = str(path)
     return {
         "timeline": timeline,
         "story": {
