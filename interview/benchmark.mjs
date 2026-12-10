@@ -38,7 +38,7 @@ export async function runModelBenchmark({
   runtime = null,
 }) {
   const session = new InterviewSession({ brief, profileKey, runtime });
-  await session.start();
+  await session.start({ openAsr: false });
   try {
     const turnResults = [];
     for (const turn of guestTurns) {

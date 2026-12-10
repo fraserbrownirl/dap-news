@@ -145,12 +145,13 @@ export async function createQvacRuntime() {
           vadParams,
         },
       });
+      const isQwen = profile.id.startsWith('qwen');
       const llmModelId = await sdk.loadModel({
         modelSrc: sdk[profile.sdkKey],
-        modelType: 'llm',
+        ...(isQwen ? { modelType: 'llm' } : {}),
         modelConfig: {
           ctxSize: profile.ctxSize,
-          flashAttention: 'on',
+          ...(isQwen ? { flashAttention: 'on' } : {}),
         },
       });
       const ttsModelId = await sdk.loadModel({
@@ -174,18 +175,19 @@ export async function createQvacRuntime() {
     async openAsrStream(asrModelId) {
       return sdk.transcribeStream({ modelId: asrModelId });
     },
-    startCompletion({ modelId, history }) {
+    startCompletion({ modelId, history, profile }) {
+      const isQwen = profile?.id?.startsWith('qwen');
       return sdk.completion({
         modelId,
         history,
         stream: true,
-        captureThinking: false,
+        ...(isQwen ? { captureThinking: false } : {}),
         generationParams: {
           temperature: 0.5,
           topK: 40,
           topP: 0.9,
           predict: 120,
-          reasoningBudget: 0,
+          ...(isQwen ? { reasoningBudget: 0 } : {}),
         },
       });
     },
@@ -246,13 +248,13 @@ export class InterviewSession extends EventEmitter {
     this._asrLoop = null;
   }
 
-  async start() {
+  async start({ openAsr = true } = {}) {
     if (!this.runtime) this.runtime = await createQvacRuntime();
     this.models = await this.runtime.loadModels({
       profileKey: this.profileKey,
       language: this.language,
     });
-    if (this.runtime.openAsrStream) {
+    if (openAsr && this.runtime.openAsrStream) {
       this.asrStream = await this.runtime.openAsrStream(this.models.asrModelId);
       this._asrLoop = this._consumeAsr(this.asrStream);
     }
