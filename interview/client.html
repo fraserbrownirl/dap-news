@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DAP Private Live Interview Client</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #0d131c; color: #e8eef7; padding: 24px; max-width: 820px; margin-inline: auto; }
+    h1 { font-size: 1.25rem; margin: 0 0 12px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+    input, textarea, button { font: inherit; border-radius: 6px; border: 1px solid #2a3a52; background: #141e2c; color: #e8eef7; padding: 8px 12px; }
+    input[type="password"] { flex: 1; min-width: 240px; }
+    textarea { width: 100%; min-height: 90px; box-sizing: border-box; }
+    button { cursor: pointer; background: #1f4b7a; border-color: #2f6aa8; }
+    button.danger { background: #7a2323; border-color: #a83232; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .status { font-size: 0.9rem; color: #9cb4d4; margin-bottom: 14px; }
+    #log { border: 1px solid #243247; border-radius: 8px; padding: 14px; min-height: 260px; max-height: 460px; overflow-y: auto; background: #0a0f17; }
+    .entry { margin-bottom: 10px; line-height: 1.45; }
+    .guest { color: #7cd4ff; }
+    .alice { color: #ffd485; }
+    .meta { color: #8da2be; font-size: 0.82rem; }
+  </style>
+</head>
+<body>
+  <h1>DAP Live Interview Studio (Private Off-Channel)</h1>
+  <div class="row">
+    <input id="token" type="password" placeholder="Interview Bearer token" autocomplete="off" />
+    <button id="connectBtn">Connect &amp; Start Mic</button>
+    <button id="interruptBtn" class="danger" disabled>Interrupt (Space)</button>
+    <button id="disconnectBtn" disabled>Stop</button>
+  </div>
+  <div class="row">
+    <textarea id="brief" placeholder="Paste story brief here before connecting or click Update Brief..."></textarea>
+  </div>
+  <div class="row">
+    <button id="resetBtn" disabled>Apply Story Brief</button>
+    <span class="status" id="status">Disconnected</span>
+  </div>
+  <div id="log" aria-live="polite"></div>
+
+  <script>
+    const el = (id) => document.getElementById(id);
+    const logEl = el('log');
+    let token = '';
+    let abortEvents = null;
+    let audioCtx = null;
+    let mediaStream = null;
+    let processor = null;
+    let playbackQueue = [];
+    let currentSource = null;
+    let currentTurnId = 0;
+
+    function addLog(cls, label, text) {
+      const div = document.createElement('div');
+      div.className = `entry ${cls}`;
+      const strong = document.createElement('strong');
+      strong.textContent = `${label}: `;
+      div.appendChild(strong);
+      div.appendChild(document.createTextNode(text));
+      logEl.appendChild(div);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function stopPlayback() {
+      playbackQueue = [];
+      if (currentSource) {
+        try { currentSource.stop(); } catch {}
+        currentSource = null;
+      }
+    }
+
+    async function drainQueue() {
+      if (currentSource || !playbackQueue.length || !audioCtx) return;
+      const item = playbackQueue.shift();
+      if (item.turnId < currentTurnId) return drainQueue();
+      const bytes = Uint8Array.from(atob(item.wavBase64), (c) => c.charCodeAt(0));
+      const decoded = await audioCtx.decodeAudioData(bytes.buffer.slice(0));
+      const source = audioCtx.createBufferSource();
+      source.buffer = decoded;
+      source.connect(audioCtx.destination);
+      currentSource = source;
+      source.onended = () => {
+        if (currentSource === source) currentSource = null;
+        void drainQueue();
+      };
+      source.start();
+    }
+
+    function downsampleTo16k(float32, inputRate) {
+      if (inputRate === 16000) return float32;
+      const ratio = inputRate / 16000;
+      const outLength = Math.floor(float32.length / ratio);
+      const out = new Float32Array(outLength);
+      for (let i = 0; i < outLength; i += 1) {
+        out[i] = float32[Math.floor(i * ratio)];
+      }
+      return out;
+    }
+
+    async function sendInterrupt() {
+      stopPlayback();
+      if (!token) return;
+      await fetch('/api/session/interrupt', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
+
+    async function streamEvents(signal) {
+      const res = await fetch('/api/session/events', {
+        headers: { Authorization: `Bearer ${token}` },
+        signal,
+      });
+      if (!res.ok) throw new Error(`Auth/events failed (${res.status})`);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let eventName = 'message';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) {
+            const payload = JSON.parse(line.slice(5).trim());
+            if (eventName === 'transcript') {
+              currentTurnId = payload.turnId;
+              addLog('guest', 'Guest', payload.text);
+            } else if (eventName === 'audio') {
+              if (payload.turnId >= currentTurnId) {
+                playbackQueue.push(payload);
+                void drainQueue();
+              }
+            } else if (eventName === 'interrupt') {
+              currentTurnId = Math.max(currentTurnId, (payload.cancelledTurnId || 0) + 1);
+              stopPlayback();
+              addLog('meta', 'System', `Interrupted (${payload.reason})`);
+            } else if (eventName === 'turn_complete') {
+              addLog('alice', 'Alice', payload.assistantReply);
+              addLog('meta', 'Latency', `end-of-turn → first audio: ${payload.firstAudioMs ?? 'n/a'} ms (total ${payload.totalMs} ms)`);
+            }
+          }
+        }
+      }
+    }
+
+    async function startMic() {
+      audioCtx = new AudioContext();
+      mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const source = audioCtx.createMediaStreamSource(mediaStream);
+      processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      let accum = [];
+      let accumSamples = 0;
+      processor.onaudioprocess = (event) => {
+        const samples = downsampleTo16k(event.inputBuffer.getChannelData(0), audioCtx.sampleRate);
+        accum.push(samples);
+        accumSamples += samples.length;
+        if (accumSamples >= 3200) {
+          const merged = new Float32Array(accumSamples);
+          let offset = 0;
+          for (const chunk of accum) { merged.set(chunk, offset); offset += chunk.length; }
+          accum = [];
+          accumSamples = 0;
+          fetch('/api/session/audio', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/octet-stream',
+            },
+            body: merged.buffer,
+          }).catch(() => {});
+        }
+      };
+      source.connect(processor);
+      processor.connect(audioCtx.destination);
+    }
+
+    function stopAll() {
+      stopPlayback();
+      if (abortEvents) abortEvents.abort();
+      if (processor) processor.disconnect();
+      if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
+      if (audioCtx) audioCtx.close().catch(() => {});
+      abortEvents = processor = mediaStream = audioCtx = null;
+      el('connectBtn').disabled = false;
+      el('interruptBtn').disabled = true;
+      el('disconnectBtn').disabled = true;
+      el('resetBtn').disabled = true;
+      el('status').textContent = 'Disconnected';
+    }
+
+    el('connectBtn').addEventListener('click', async () => {
+      token = el('token').value.trim();
+      if (!token) { el('status').textContent = 'Enter Bearer token first'; return; }
+      try {
+        const health = await fetch('/api/health', { headers: { Authorization: `Bearer ${token}` } });
+        if (!health.ok) throw new Error(`Unauthorized (${health.status})`);
+        const info = await health.json();
+        if (el('brief').value.trim()) {
+          await fetch('/api/session/reset', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ brief: el('brief').value.trim() }),
+          });
+        }
+        abortEvents = new AbortController();
+        void streamEvents(abortEvents.signal).catch((err) => {
+          if (!abortEvents?.signal.aborted) el('status').textContent = `Disconnected: ${err.message}`;
+        });
+        await startMic();
+        el('connectBtn').disabled = true;
+        el('interruptBtn').disabled = false;
+        el('disconnectBtn').disabled = false;
+        el('resetBtn').disabled = false;
+        el('status').textContent = `Live (${info.profile}) — mic active`;
+      } catch (err) {
+        stopAll();
+        el('status').textContent = `Error: ${err.message}`;
+      }
+    });
+
+    el('interruptBtn').addEventListener('click', () => void sendInterrupt());
+    el('disconnectBtn').addEventListener('click', stopAll);
+    el('resetBtn').addEventListener('click', async () => {
+      await fetch('/api/session/reset', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ brief: el('brief').value.trim() }),
+      });
+      addLog('meta', 'System', 'Story brief applied and conversation reset.');
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.code === 'Space' && !el('interruptBtn').disabled && document.activeElement?.tagName !== 'TEXTAREA') {
+        e.preventDefault();
+        void sendInterrupt();
+      }
+    });
+  </script>
+</body>
+</html>

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test tests/js/*.test.js",
-    "test:syntax": "node --check cloudflare/worker.js && node --check cloudflare/assets/player.js && node --check worker/qvac.mjs && node --check worker/qvac-media.mjs",
+    "test:syntax": "node --check cloudflare/worker.js && node --check cloudflare/assets/player.js && node --check worker/qvac.mjs && node --check worker/qvac-media.mjs && node --check interview/session.mjs && node --check interview/server.mjs && node --check interview/client.mjs && node --check interview/benchmark.mjs",
     "deploy:staging": "wrangler deploy --env staging",
     "deploy:production": "wrangler deploy --env production"
   },
