@@ -199,13 +199,6 @@ export async function createQvacRuntime() {
         stream: false,
       });
     },
-    async openTtsStream(ttsModelId) {
-      return sdk.textToSpeechStream({
-        modelId: ttsModelId,
-        inputType: 'text',
-        accumulateSentences: true,
-      });
-    },
     async cancelRequest(requestId) {
       if (!requestId || typeof sdk.cancel !== 'function') return;
       await sdk.cancel({ requestId }).catch(() => {});
