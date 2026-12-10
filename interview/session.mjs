@@ -401,6 +401,7 @@ export class InterviewSession extends EventEmitter {
       })();
     }
 
+    const queuedSentences = [];
     try {
       const completion = this.runtime.startCompletion({
         modelId: this.models.llmModelId,
@@ -422,40 +423,28 @@ export class InterviewSession extends EventEmitter {
         if (piece.includes('<think>')) inThink = true;
         if (!inThink) {
           this.emit('token', { turnId, token: piece });
-          if (ttsStream) {
-            const cleanPiece = piece.replace(/[*_`#]+/g, '');
-            if (cleanPiece) ttsStream.write(cleanPiece);
-          } else {
-            pendingText += piece;
-            const { sentences, remainder } = extractSpokenSentences(pendingText);
-            pendingText = remainder;
-            for (const sentence of sentences) {
-              if (this.activeTurnId !== turnId) {
-                metrics.interrupted = true;
-                break;
-              }
-              await speakChunk(sentence);
-            }
-          }
+          pendingText += piece;
+          const { sentences, remainder } = extractSpokenSentences(pendingText);
+          pendingText = remainder;
+          queuedSentences.push(...sentences);
         }
         if (piece.includes('</think>')) {
           inThink = false;
           const after = piece.split('</think>').pop() || '';
-          if (ttsStream) {
-            const cleanAfter = after.replace(/[*_`#]+/g, '');
-            if (cleanAfter) ttsStream.write(cleanAfter);
-          } else {
-            pendingText += after;
-          }
+          pendingText += after;
         }
       }
       this.activeLlmRequestId = null;
 
-      if (ttsStream) {
-        try { ttsStream.end(); } catch {}
-        if (drainTts) await drainTts;
-      } else if (this.activeTurnId === turnId && pendingText.trim()) {
-        await speakChunk(pendingText.trim());
+      if (pendingText.trim()) queuedSentences.push(pendingText.trim());
+      // Speak each sentence after completion.tokenStream closes so the QVAC
+      // sidecar never interleaves an open LLM stream with a unary TTS call.
+      for (const sentence of queuedSentences) {
+        if (this.activeTurnId !== turnId) {
+          metrics.interrupted = true;
+          break;
+        }
+        await speakChunk(sentence);
       }
     } catch (error) {
       if (this.activeTurnId !== turnId) {
