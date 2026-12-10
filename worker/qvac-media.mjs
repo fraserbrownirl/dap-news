@@ -240,6 +240,8 @@ async function ensureVideo() {
   if (videoModel) return videoModel.id;
   await releaseSpeech();
   await releaseImage();
+  await releaseWorld();
+  const offload = process.env.QVAC_VIDEO_OFFLOAD === '1';
   const id = await loadOnceMore({
     modelSrc: WAN2_1_I2V_14B_480P_Q4_K_M,
     modelType: 'sdcpp-generation',
@@ -251,8 +253,8 @@ async function ensureVideo() {
       vaeModelSrc: WAN_2_1_COMFYUI_REPACKAGED_VAE,
       clipVisionModelSrc: CLIP_VISION_H,
       diffusionFlashAttention: true,
-      offloadToCpu: true,
-      paramsBackend: 'vae=cpu',
+      offloadToCpu: offload,
+      ...(offload ? { paramsBackend: 'vae=cpu' } : {}),
       vaeTiling: true,
     },
     onProgress: (progress) => {
@@ -302,6 +304,11 @@ async function animate(request) {
     seed: Number.isFinite(request.seed) ? request.seed : 42,
     vaeTiling: true,
   });
+  if (run.progressStream) {
+    for await (const { step, totalSteps } of run.progressStream) {
+      log(`video step ${step}/${totalSteps}`);
+    }
+  }
   const outputs = await run.outputs;
   if (!outputs?.length || !outputs[0]?.length) throw new Error('video generation returned no output');
   writeAtomically(request.output, outputs[0]);
