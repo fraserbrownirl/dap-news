@@ -130,6 +130,8 @@ def run_preview(args) -> int:
             worker_path=args.worker,
             media_worker_path=args.media_worker,
             timeout=args.timeout,
+            verbatim=getattr(args, "verbatim", True),
+            fetch_remote=getattr(args, "fetch_sources", True),
         )
     except (WorkerError, MediaError, ValueError) as err:
         print(f"error: production failed: {err}", file=sys.stderr)
@@ -186,12 +188,22 @@ def run_air(args, config) -> int:
             bundle = load_bundle(directory)
             bundle["artifact_path"] = str(directory)
         else:
+            prior_sources = {
+                item.id: queue.prior_story_sources(edition.pulse, item.id)
+                for item in edition.items
+            }
             bundle = produce_stories(
                 list(edition.items),
                 directory,
                 languages,
                 timeout=args.timeout,
+                verbatim=getattr(args, "verbatim", True),
+                fetch_remote=getattr(args, "fetch_sources", True),
+                prior_sources=prior_sources,
             )
+            for item in edition.items:
+                urls = [item.url, *item.also]
+                queue.record_story_sources(edition.pulse, item.id, urls)
         bundle.update(
             {
                 "editionAt": edition.edition_at.isoformat() if edition.edition_at else None,

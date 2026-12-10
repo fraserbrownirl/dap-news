@@ -10,6 +10,7 @@
   let currentGeneration = null;
   let currentBeat = null;
   let currentStory = null;
+  let currentSourceKey = null;
   let blocks = {};
   let initialized = false;
   let playIntent = true;
@@ -189,12 +190,34 @@
     blocks = {};
     currentBeat = null;
     currentStory = null;
+    currentSourceKey = null;
     for (const beat of timeline.beats) {
       const paragraph = document.createElement("p");
       paragraph.textContent = beat.text;
       el("track").appendChild(paragraph);
       blocks[beat.id] = paragraph;
     }
+  }
+
+  function updateSourceLink(url, author) {
+    const key = `${url || ""}\x1f${author || ""}`;
+    if (key === currentSourceKey) return;
+    currentSourceKey = key;
+    const sourceEl = el("source");
+    if (!url) {
+      sourceEl.removeAttribute("href");
+      el("byline").textContent = author || "";
+      return;
+    }
+    const link = postLink(url);
+    const label = author || byline(url);
+    sourceEl.href = link.href;
+    if (link.newTab) sourceEl.target = "_blank";
+    else sourceEl.removeAttribute("target");
+    sourceEl.setAttribute("aria-label", `Open the original post by ${label}`);
+    sourceEl.title = `Open the original post by ${label}`;
+    el("byline").textContent = label;
+    sourceEl.querySelector("use").setAttribute("href", link.x ? "#dap-x" : "#dap-source");
   }
 
   function sync() {
@@ -211,20 +234,12 @@
       head.classList.remove("arrive");
       void head.offsetWidth;
       head.classList.add("arrive");
-      const link = postLink(story.url);
-      const handle = byline(story.url);
-      el("source").href = link.href;
-      if (link.newTab) el("source").target = "_blank";
-      else el("source").removeAttribute("target");
-      el("source").setAttribute("aria-label", `Open the original post by ${handle}`);
-      el("source").title = `Open the original post by ${handle}`;
-      el("byline").textContent = handle;
-      el("source").querySelector("use").setAttribute("href", link.x ? "#dap-x" : "#dap-source");
       el("storyText").textContent = timeline.beats
         .filter((item) => (item.story?.story_id || timeline.story_id) === storyId)
         .map((item) => item.text)
         .join(" ");
     }
+    updateSourceLink(beat.url || story.url, beat.author || "");
     if (currentBeat && blocks[currentBeat]) blocks[currentBeat].classList.remove("active");
     if (currentBeat !== beat.id) {
       currentBeat = beat.id;

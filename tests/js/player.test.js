@@ -293,3 +293,50 @@ test('shorter language wraps position instead of clamping to the end of the file
 
   assert.equal(audio.currentTime, 5);
 });
+
+
+test('source link and author update per chunk across post, linked page, and also posts', async () => {
+  const app = await boot();
+  const { document } = app.window;
+  const audio = document.getElementById('audio');
+  const next = channel('generation-verbatim');
+  const story = next.channels.en.stories[0];
+  next.channels.en.beats = [
+    {
+      id: 'story-1-b0', start: 0, end: 8, text: 'Post sentence.',
+      audio: 'https://media.test/en.wav', image: 'https://media.test/first.png',
+      author: 'Eddie Chang', url: 'https://x.com/EddieChangMD/status/100', source_kind: 'post', story,
+    },
+    {
+      id: 'story-1-b1', start: 8, end: 15, text: 'Essay sentence.',
+      audio: 'https://media.test/en.wav', image: 'https://media.test/second.png',
+      author: 'eddiechangmd.substack.com', url: 'https://eddiechangmd.substack.com/p/neural-code', source_kind: 'page', story,
+    },
+    {
+      id: 'story-1-b2', start: 15, end: 20, text: 'Also post sentence.',
+      audio: 'https://media.test/en.wav', image: 'https://media.test/first.png',
+      author: 'a16z', url: 'https://x.com/a16z/status/200', source_kind: 'also', story,
+    },
+  ];
+  next.position = 1;
+  app.setData(next);
+  await app.timers.at(-1).callback();
+  await settle();
+
+  const source = document.getElementById('source');
+  assert.equal(document.getElementById('byline').textContent, 'Eddie Chang');
+  assert.equal(source.getAttribute('href'), 'https://x.com/EddieChangMD/status/100');
+  assert.equal(source.querySelector('use').getAttribute('href'), '#dap-x');
+
+  audio.currentTime = 10;
+  audio.dispatchEvent(new app.window.Event('timeupdate'));
+  assert.equal(document.getElementById('byline').textContent, 'eddiechangmd.substack.com');
+  assert.equal(source.getAttribute('href'), 'https://eddiechangmd.substack.com/p/neural-code');
+  assert.equal(source.querySelector('use').getAttribute('href'), '#dap-source');
+
+  audio.currentTime = 17;
+  audio.dispatchEvent(new app.window.Event('timeupdate'));
+  assert.equal(document.getElementById('byline').textContent, 'a16z');
+  assert.equal(source.getAttribute('href'), 'https://x.com/a16z/status/200');
+  assert.equal(source.querySelector('use').getAttribute('href'), '#dap-x');
+});

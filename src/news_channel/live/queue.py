@@ -46,6 +46,14 @@ class EditionQueue:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS story_sources (
+                pulse TEXT NOT NULL,
+                story_id TEXT NOT NULL,
+                url TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                observed_at TEXT NOT NULL,
+                PRIMARY KEY (pulse, story_id, url)
+            );
             INSERT INTO metadata(key, value)
             VALUES ('turn', '0')
             ON CONFLICT(key) DO NOTHING;
@@ -296,6 +304,53 @@ class EditionQueue:
             "UPDATE editions SET state='aired' WHERE id=? AND state='airing'",
             (edition_id,),
         )
+
+    def prior_story_sources(self, pulse: str, story_id: str) -> list[str]:
+        rows = self.db.execute(
+            """
+            SELECT url FROM story_sources
+            WHERE pulse=? AND story_id=?
+            ORDER BY position
+            """,
+            (pulse, story_id),
+        ).fetchall()
+        return [row["url"] for row in rows]
+
+    def record_story_sources(
+        self,
+        pulse: str,
+        story_id: str,
+        urls: list[str],
+        now: datetime | None = None,
+    ) -> None:
+        observed = (now or utcnow()).isoformat()
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            pos = self.db.execute(
+                "SELECT COALESCE(MAX(position), -1) FROM story_sources WHERE pulse=? AND story_id=?",
+                (pulse, story_id),
+            ).fetchone()[0]
+            for url in urls:
+                if not url:
+                    continue
+                exists = self.db.execute(
+                    "SELECT 1 FROM story_sources WHERE pulse=? AND story_id=? AND url=?",
+                    (pulse, story_id, url),
+                ).fetchone()
+                if exists:
+                    continue
+                pos += 1
+                self.db.execute(
+                    """
+                    INSERT INTO story_sources(pulse, story_id, url, position, observed_at)
+                    VALUES(?,?,?,?,?)
+                    """,
+                    (pulse, story_id, url, pos, observed),
+                )
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
 
     def states(self) -> dict[str, str]:
         return {

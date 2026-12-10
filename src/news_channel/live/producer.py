@@ -16,7 +16,8 @@ from .broadcast import (
 )
 from .cli import write_english
 from .media_worker import QvacMediaWorker
-from .pipeline import localize_document
+from .pipeline import chunk_source_entries, localize_document
+from .sources import SourceEntry, resolve_story_sources
 from .types import BroadcastDocument, Story, document_from_dict
 from .worker import QvacWorker
 
@@ -40,18 +41,78 @@ def _load_text(path: Path, languages: list[str]) -> dict[str, BroadcastDocument]
         return {}
 
 
-def _write_text(
-    story: Story, languages: list[str], text_worker, assets_dir: Path, timeout
-) -> dict[str, BroadcastDocument]:
-    """Write and localize one story, checkpointing so a restart reuses it.
+def _load_sources(path: Path) -> list[SourceEntry]:
+    if not path.is_file():
+        return []
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))["entries"]
+        return [SourceEntry.from_dict(item) for item in saved]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
 
-    Media files are named after the text they speak or draw, so reusing the
-    checkpoint keeps every cached narration and image valid.
+
+def _resolve_and_checkpoint_sources(
+    story: Story,
+    assets_dir: Path,
+    *,
+    source_resolver=None,
+    fetch_remote: bool = True,
+    follow_links: bool = True,
+    prior_urls: list[str] | tuple[str, ...] = (),
+) -> list[SourceEntry]:
+    path = assets_dir / f"{story.id}-sources.json"
+    entries = _load_sources(path)
+    if entries:
+        return entries
+    if source_resolver is not None:
+        entries = list(source_resolver(story))
+    else:
+        entries = resolve_story_sources(
+            story,
+            fetch_remote=fetch_remote,
+            follow_links=follow_links,
+            prior_urls=prior_urls,
+        )
+    _write_json(path, {"entries": [entry.to_dict() for entry in entries]})
+    return entries
+
+
+def _write_text(
+    story: Story,
+    languages: list[str],
+    text_worker,
+    assets_dir: Path,
+    timeout,
+    *,
+    verbatim: bool = False,
+    source_resolver=None,
+    fetch_remote: bool = True,
+    follow_links: bool = True,
+    prior_urls: list[str] | tuple[str, ...] = (),
+) -> dict[str, BroadcastDocument]:
+    """Produce English + localized documents for one story, checkpointed on disk.
+
+    In verbatim mode (source-first), resolves the story's primary post, linked
+    pages, and `also` posts in order, then asks Qwen only to group the verbatim
+    sentences into visual chunks + wordless visual briefs and translate the full
+    text. Media files are named after the text they speak or draw, so reusing
+    the checkpoint keeps every cached narration and image valid.
     """
     path = assets_dir / f"{story.id}-text.json"
     documents = _load_text(path, languages)
     if "en" not in documents:
-        documents = {"en": write_english(story, text_worker, timeout)}
+        if verbatim:
+            entries = _resolve_and_checkpoint_sources(
+                story,
+                assets_dir,
+                source_resolver=source_resolver,
+                fetch_remote=fetch_remote,
+                follow_links=follow_links,
+                prior_urls=prior_urls,
+            )
+            documents = {"en": chunk_source_entries(story, entries, text_worker, timeout)}
+        else:
+            documents = {"en": write_english(story, text_worker, timeout)}
     for language in languages[1:]:
         if language not in documents:
             documents[language] = localize_document(
@@ -71,6 +132,11 @@ def produce_stories(
     timeout: float | None = None,
     text_worker=None,
     media_worker=None,
+    verbatim: bool = False,
+    source_resolver=None,
+    fetch_remote: bool = True,
+    follow_links: bool = True,
+    prior_sources: dict[str, list[str]] | None = None,
 ) -> dict:
     """Produce one multilingual channel from complete stories.
 
@@ -95,7 +161,19 @@ def produce_stories(
     try:
         text_worker.start()
         story_documents = [
-            _write_text(story, languages, text_worker, assets_dir, timeout) for story in stories
+            _write_text(
+                story,
+                languages,
+                text_worker,
+                assets_dir,
+                timeout,
+                verbatim=verbatim,
+                source_resolver=source_resolver,
+                fetch_remote=fetch_remote,
+                follow_links=follow_links,
+                prior_urls=(prior_sources or {}).get(story.id, ()),
+            )
+            for story in stories
         ]
     finally:
         text_worker.close()

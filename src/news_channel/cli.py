@@ -58,6 +58,18 @@ def main(argv: list[str] | None = None, worker_factory=None) -> int:
     preview_p.add_argument("--serve-existing", action="store_true")
     preview_p.add_argument("--worker", default=None)
     preview_p.add_argument("--media-worker", default=None)
+    preview_p.add_argument(
+        "--verbatim",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Read full source posts/pages verbatim instead of rewriting",
+    )
+    preview_p.add_argument(
+        "--fetch-sources",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Fetch full X posts and linked pages in verbatim mode",
+    )
 
     air_p = sub.add_parser("air", help="Run the nonstop local QVAC news channel")
     air_p.add_argument("--edition-file", action="append", default=[])
@@ -72,6 +84,18 @@ def main(argv: list[str] | None = None, worker_factory=None) -> int:
     air_p.add_argument("--port", type=int, default=8765)
     air_p.add_argument("--publish-url", default=None)
     air_p.add_argument("--publish-token-file", default=None)
+    air_p.add_argument(
+        "--verbatim",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Read full source posts/pages verbatim instead of rewriting",
+    )
+    air_p.add_argument(
+        "--fetch-sources",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Fetch full X posts and linked pages in verbatim mode",
+    )
 
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)

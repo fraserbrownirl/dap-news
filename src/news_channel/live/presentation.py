@@ -43,6 +43,9 @@ def build_timeline(
             "text": beat["text"],
             "image": image,
         }
+        for field in ("author", "url", "source_kind"):
+            if beat.get(field):
+                entry[field] = beat[field]
         if audios is not None:
             entry["audio"] = audios[i]
         timeline_beats.append(entry)

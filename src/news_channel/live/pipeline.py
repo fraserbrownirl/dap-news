@@ -7,8 +7,15 @@ import json
 import re
 from typing import Protocol
 
+from .sources import SourceEntry
 from .types import BroadcastDocument, LocalizedBeat, Story, VisualBeat
 from .worker import WorkerError
+
+# Keep each Qwen chunk/localize call well within the 8192-token context window
+# while supporting arbitrarily long verbatim posts and linked pages.
+MAX_CHUNK_WINDOW_SENTENCES = 24
+MAX_LOCALIZE_BATCH_BEATS = 4
+MAX_LOCALIZE_BATCH_CHARS = 1400
 
 # Two marker forms occur in the wild:
 #   - the runtime-separated form <|thinking|>...<|/thinking|>
@@ -66,6 +73,9 @@ def request_json(worker: Worker, payload: dict, timeout: float | None = None) ->
             if payload.get("op") == "write":
                 data = normalize_write_payload(data)
                 validate_write_payload(data)
+            elif payload.get("op") == "chunk":
+                sentences = (payload.get("source") or {}).get("sentences") or []
+                validate_chunk_payload(data, sentences)
             else:
                 validate_localize_payload(data)
             return data
@@ -127,6 +137,25 @@ def validate_write_payload(data: dict) -> None:
         if not isinstance(beat.get("visual_brief"), str):
             raise TypeError("beat visual_brief must be a string")
     validate_beat_coverage(sentences, beats)
+
+
+def validate_chunk_payload(data: dict, sentences: list[str]) -> None:
+    if not isinstance(data.get("headline"), str) or not data["headline"].strip():
+        raise ValueError("chunk headline missing or not a string")
+    if not isinstance(data.get("caption"), str) or not data["caption"].strip():
+        raise ValueError("chunk caption missing or not a string")
+    chunks = data.get("chunks")
+    if not isinstance(chunks, list) or not chunks:
+        raise ValueError("chunks must be a non-empty list")
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            raise TypeError("each chunk must be an object")
+        for key in ("sentence_start", "sentence_end"):
+            if not isinstance(chunk.get(key), int) or isinstance(chunk.get(key), bool):
+                raise TypeError(f"chunk {key} must be an integer")
+        if not isinstance(chunk.get("visual_brief"), str) or not chunk["visual_brief"].strip():
+            raise ValueError("each chunk needs a non-empty visual_brief")
+    validate_beat_coverage(sentences, chunks)
 
 
 def validate_localize_payload(data: dict) -> None:
@@ -216,6 +245,9 @@ def build_localized_document(
             sentence_start=en.sentence_start,
             sentence_end=en.sentence_end,
             text=loc["text"],
+            author=en.author,
+            url=en.url,
+            source_kind=en.source_kind,
         )
         for en, loc in zip(english.beats, localized)
     ]
@@ -233,19 +265,131 @@ def build_spanish_document(story, english, localize_data):
     return build_localized_document(story, english, localize_data, "es")
 
 
-def localize_document(story, english, worker, language, timeout=None):
-    data = request_json(
-        worker,
-        {
-            "op": "localize",
-            "language": language,
-            "headline": english.headline,
-            "caption": english.caption,
-            "beats": [{"text": beat.text} for beat in english.beats],
-        },
-        timeout=timeout,
+def _localize_batches(beats: list[VisualBeat]) -> list[list[VisualBeat]]:
+    batches: list[list[VisualBeat]] = []
+    current: list[VisualBeat] = []
+    chars = 0
+    for beat in beats:
+        length = len(beat.text)
+        if current and (
+            len(current) >= MAX_LOCALIZE_BATCH_BEATS
+            or chars + length > MAX_LOCALIZE_BATCH_CHARS
+        ):
+            batches.append(current)
+            current = []
+            chars = 0
+        current.append(beat)
+        chars += length
+    if current:
+        batches.append(current)
+    return batches
+
+
+def chunk_source_entries(
+    story: Story,
+    entries: list[SourceEntry],
+    worker: Worker,
+    timeout: float | None = None,
+) -> BroadcastDocument:
+    """Cut verbatim source entries into unbounded visual chunks.
+
+    Qwen only groups each source's exact sentences into contiguous ranges and
+    writes a wordless visual brief per chunk. Python slices the original
+    verbatim sentences and binds each chunk to its source author, kind, and URL.
+    """
+    if not entries:
+        raise ValueError(f"story {story.id!r} has no source entries to chunk")
+    headline = story.title
+    caption = story.title[:60]
+    beats: list[VisualBeat] = []
+    sentence_offset = 0
+
+    for entry_index, entry in enumerate(entries):
+        sentences = list(entry.sentences)
+        if not sentences:
+            continue
+        author_label = entry.author or entry.handle
+        for win_start in range(0, len(sentences), MAX_CHUNK_WINDOW_SENTENCES):
+            window = sentences[win_start : win_start + MAX_CHUNK_WINDOW_SENTENCES]
+            chunk_data = request_json(
+                worker,
+                {
+                    "op": "chunk",
+                    "source": {
+                        "author": author_label,
+                        "title": entry.title,
+                        "url": entry.url,
+                        "kind": entry.kind,
+                        "sentences": window,
+                    },
+                },
+                timeout=timeout,
+            )
+            if entry_index == 0 and win_start == 0:
+                headline = chunk_data["headline"]
+                caption = chunk_data["caption"]
+            for chunk in chunk_data["chunks"]:
+                start = chunk["sentence_start"]
+                end = chunk["sentence_end"]
+                verbatim = " ".join(window[start : end + 1])
+                beats.append(
+                    VisualBeat(
+                        id=beat_id(story.id, len(beats)),
+                        sentence_start=sentence_offset + win_start + start,
+                        sentence_end=sentence_offset + win_start + end,
+                        text=verbatim,
+                        visual_brief=chunk["visual_brief"],
+                        author=author_label,
+                        url=entry.url,
+                        source_kind=entry.kind,
+                    )
+                )
+        sentence_offset += len(sentences)
+
+    if not beats:
+        raise ValueError(f"story {story.id!r} produced no verbatim beats")
+    return BroadcastDocument(
+        story_id=story.id,
+        url=story.url,
+        headline=headline,
+        caption=caption,
+        language="en",
+        beats=beats,
     )
-    return build_localized_document(story, english, data, language)
+
+
+def localize_document(story, english, worker, language, timeout=None):
+    batches = _localize_batches(list(english.beats))
+    localized_beats: list[dict] = []
+    headline = english.headline
+    caption = english.caption
+    for index, batch in enumerate(batches):
+        data = request_json(
+            worker,
+            {
+                "op": "localize",
+                "language": language,
+                "headline": english.headline,
+                "caption": english.caption,
+                "beats": [{"text": beat.text} for beat in batch],
+            },
+            timeout=timeout,
+        )
+        if index == 0:
+            headline = data["headline"]
+            caption = data["caption"]
+        if len(data["beats"]) != len(batch):
+            raise ValueError(
+                f"localization batch {index} returned {len(data['beats'])} beats, "
+                f"expected {len(batch)}"
+            )
+        localized_beats.extend(data["beats"])
+    return build_localized_document(
+        story,
+        english,
+        {"headline": headline, "caption": caption, "beats": localized_beats},
+        language,
+    )
 
 
 def produce(story: Story, worker: Worker, language: str = "es", timeout: float | None = None):

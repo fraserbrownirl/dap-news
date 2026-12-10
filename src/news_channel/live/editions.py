@@ -95,6 +95,8 @@ class Edition:
                     "url": item.url,
                     "pulse": item.pulse,
                     "room": item.room,
+                    **({"also": list(item.also)} if item.also else {}),
+                    **({"publishedAt": item.published_at} if item.published_at else {}),
                 }
                 for item in self.items
             ],
@@ -136,6 +138,8 @@ def make_edition(
         if not guid or not title or not url:
             raise ValueError(f"{pulse}: every edition item needs id, title, and url")
         synopsis = str(row.get("synopsis") or row.get("description") or title).strip()
+        raw_also = row.get("also") or ()
+        also = tuple(str(u).strip() for u in raw_also if isinstance(u, str) and u.strip())
         items.append(
             Story(
                 id=str(row.get("id") or canonical_id(pulse, guid)),
@@ -145,6 +149,8 @@ def make_edition(
                 url=url,
                 pulse=pulse,
                 room=room,
+                also=also,
+                published_at=str(row.get("publishedAt") or row.get("published_at") or ""),
             )
         )
     identity = json.dumps(

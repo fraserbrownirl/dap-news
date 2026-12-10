@@ -16,9 +16,13 @@ class Story:
     why_it_matters: str = ""
     pulse: str = ""
     room: str = ""
+    also: tuple[str, ...] = ()
+    published_at: str = ""
 
     @classmethod
     def from_dict(cls, data: dict) -> Story:
+        raw_also = data.get("also") or ()
+        also = tuple(str(u).strip() for u in raw_also if isinstance(u, str) and u.strip())
         return cls(
             id=_require_str(data, "id"),
             title=_require_str(data, "title"),
@@ -27,6 +31,8 @@ class Story:
             why_it_matters=str(data.get("whyItMatters") or ""),
             pulse=str(data.get("pulse") or ""),
             room=str(data.get("room") or ""),
+            also=also,
+            published_at=str(data.get("publishedAt") or data.get("published_at") or ""),
         )
 
 
@@ -39,6 +45,9 @@ class VisualBeat:
     sentence_end: int
     text: str
     visual_brief: str = ""
+    author: str = ""
+    url: str = ""
+    source_kind: str = ""
 
     @property
     def sentence_count(self) -> int:
@@ -47,12 +56,15 @@ class VisualBeat:
 
 @dataclass(frozen=True)
 class LocalizedBeat:
-    """A beat's localized text; the beat ID comes from the English beat."""
+    """A beat's localized text; the beat ID and source provenance come from the English beat."""
 
     id: str
     sentence_start: int
     sentence_end: int
     text: str
+    author: str = ""
+    url: str = ""
+    source_kind: str = ""
 
 
 @dataclass(frozen=True)
@@ -80,6 +92,9 @@ class BroadcastDocument:
                     "sentence_end": beat.sentence_end,
                     "text": beat.text,
                     **({"visual_brief": beat.visual_brief} if isinstance(beat, VisualBeat) else {}),
+                    **({"author": beat.author} if beat.author else {}),
+                    **({"url": beat.url} if beat.url else {}),
+                    **({"source_kind": beat.source_kind} if beat.source_kind else {}),
                 }
                 for beat in self.beats
             ],
@@ -96,6 +111,9 @@ def document_from_dict(data: dict) -> BroadcastDocument:
             sentence_end=beat["sentence_end"],
             text=beat["text"],
             visual_brief=beat.get("visual_brief", ""),
+            author=beat.get("author", ""),
+            url=beat.get("url", ""),
+            source_kind=beat.get("source_kind", ""),
         )
         if english
         else LocalizedBeat(
@@ -103,6 +121,9 @@ def document_from_dict(data: dict) -> BroadcastDocument:
             sentence_start=beat["sentence_start"],
             sentence_end=beat["sentence_end"],
             text=beat["text"],
+            author=beat.get("author", ""),
+            url=beat.get("url", ""),
+            source_kind=beat.get("source_kind", ""),
         )
         for beat in data["beats"]
     ]
