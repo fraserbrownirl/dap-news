@@ -197,6 +197,13 @@ export async function createQvacRuntime() {
         stream: false,
       });
     },
+    async openTtsStream(ttsModelId) {
+      return sdk.textToSpeechStream({
+        modelId: ttsModelId,
+        inputType: 'text',
+        accumulateSentences: true,
+      });
+    },
     async cancelRequest(requestId) {
       if (!requestId || typeof sdk.cancel !== 'function') return;
       await sdk.cancel({ requestId }).catch(() => {});
@@ -231,6 +238,7 @@ export class InterviewSession extends EventEmitter {
     this.activeTurnId = 0;
     this.activeLlmRequestId = null;
     this.activeTtsRequestId = null;
+    this.activeTtsStream = null;
     this.speaking = false;
     this.bargeInFrames = 0;
     this.turns = [];
@@ -300,8 +308,13 @@ export class InterviewSession extends EventEmitter {
     this.speaking = false;
     const llmId = this.activeLlmRequestId;
     const ttsId = this.activeTtsRequestId;
+    const ttsStream = this.activeTtsStream;
     this.activeLlmRequestId = null;
     this.activeTtsRequestId = null;
+    this.activeTtsStream = null;
+    if (ttsStream && typeof ttsStream.end === 'function') {
+      try { ttsStream.end(); } catch {}
+    }
     if (llmId && this.runtime?.cancelRequest) await this.runtime.cancelRequest(llmId);
     if (ttsId && this.runtime?.cancelRequest) await this.runtime.cancelRequest(ttsId);
     if (wasSpeaking || reason === 'client') {
@@ -341,6 +354,25 @@ export class InterviewSession extends EventEmitter {
     let chunkSeq = 0;
     let inThink = false;
 
+    const emitWav = (samples, sampleRate, spokenText) => {
+      if (this.activeTurnId !== turnId || !samples || !samples.length) return;
+      const wav = pcmToWav(samples, sampleRate || TTS_SAMPLE_RATE);
+      if (metrics.firstAudioMs === null) {
+        metrics.firstAudioMs = Date.now() - endOfTurnAt;
+      }
+      chunkSeq += 1;
+      metrics.chunks = chunkSeq;
+      this.emit('audio', {
+        turnId,
+        seq: chunkSeq,
+        text: spokenText,
+        sampleRate: sampleRate || TTS_SAMPLE_RATE,
+        wavBase64: wav.toString('base64'),
+        bytes: wav.length,
+        latencyMs: Date.now() - endOfTurnAt,
+      });
+    };
+
     const speakChunk = async (sentence) => {
       const spoken = stripReasoning(sentence);
       if (!spoken || this.activeTurnId !== turnId) return;
@@ -352,24 +384,27 @@ export class InterviewSession extends EventEmitter {
       const samples = await tts.buffer;
       const sampleRate = (await tts.sampleRate) || TTS_SAMPLE_RATE;
       this.activeTtsRequestId = null;
-      if (this.activeTurnId !== turnId) return;
-      if (!samples || !samples.length) return;
-      const wav = pcmToWav(samples, sampleRate);
-      if (metrics.firstAudioMs === null) {
-        metrics.firstAudioMs = Date.now() - endOfTurnAt;
-      }
-      chunkSeq += 1;
-      metrics.chunks = chunkSeq;
-      this.emit('audio', {
-        turnId,
-        seq: chunkSeq,
-        text: spoken,
-        sampleRate,
-        wavBase64: wav.toString('base64'),
-        bytes: wav.length,
-        latencyMs: Date.now() - endOfTurnAt,
-      });
+      emitWav(samples, sampleRate, spoken);
     };
+
+    let ttsStream = null;
+    let drainTts = null;
+    if (this.runtime.openTtsStream) {
+      ttsStream = await this.runtime.openTtsStream(this.models.ttsModelId);
+      this.activeTtsStream = ttsStream;
+      drainTts = (async () => {
+        try {
+          for await (const frame of ttsStream) {
+            if (this.activeTurnId !== turnId) break;
+            if (frame?.buffer?.length) {
+              emitWav(frame.buffer, frame.sampleRate || TTS_SAMPLE_RATE, frame.sentenceChunk || '');
+            }
+          }
+        } catch (err) {
+          if (this.activeTurnId === turnId) throw err;
+        }
+      })();
+    }
 
     try {
       const completion = this.runtime.startCompletion({
@@ -391,27 +426,40 @@ export class InterviewSession extends EventEmitter {
         rawReply += piece;
         if (piece.includes('<think>')) inThink = true;
         if (!inThink) {
-          pendingText += piece;
           this.emit('token', { turnId, token: piece });
-          const { sentences, remainder } = extractSpokenSentences(pendingText);
-          pendingText = remainder;
-          for (const sentence of sentences) {
-            if (this.activeTurnId !== turnId) {
-              metrics.interrupted = true;
-              break;
+          if (ttsStream) {
+            const cleanPiece = piece.replace(/[*_`#]+/g, '');
+            if (cleanPiece) ttsStream.write(cleanPiece);
+          } else {
+            pendingText += piece;
+            const { sentences, remainder } = extractSpokenSentences(pendingText);
+            pendingText = remainder;
+            for (const sentence of sentences) {
+              if (this.activeTurnId !== turnId) {
+                metrics.interrupted = true;
+                break;
+              }
+              await speakChunk(sentence);
             }
-            await speakChunk(sentence);
           }
         }
         if (piece.includes('</think>')) {
           inThink = false;
           const after = piece.split('</think>').pop() || '';
-          pendingText += after;
+          if (ttsStream) {
+            const cleanAfter = after.replace(/[*_`#]+/g, '');
+            if (cleanAfter) ttsStream.write(cleanAfter);
+          } else {
+            pendingText += after;
+          }
         }
       }
       this.activeLlmRequestId = null;
 
-      if (this.activeTurnId === turnId && pendingText.trim()) {
+      if (ttsStream) {
+        try { ttsStream.end(); } catch {}
+        if (drainTts) await drainTts;
+      } else if (this.activeTurnId === turnId && pendingText.trim()) {
         await speakChunk(pendingText.trim());
       }
     } catch (error) {
@@ -424,6 +472,7 @@ export class InterviewSession extends EventEmitter {
     } finally {
       this.activeLlmRequestId = null;
       this.activeTtsRequestId = null;
+      this.activeTtsStream = null;
       if (this.activeTurnId === turnId) this.speaking = false;
       else metrics.interrupted = true;
     }
