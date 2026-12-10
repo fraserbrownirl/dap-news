@@ -398,10 +398,26 @@ def animate_beats(
                 timeout=timeout,
             )
             produced = Path(response["result"]["path"])
-            if not produced.is_file() or produced.stat().st_size == 0:
-                raise MediaError("video worker returned an empty or missing file")
-            encoded = encode_h264_mp4(produced, mp4_path)
-            produced.unlink(missing_ok=True)
+            if produced.is_dir():
+                frames = sorted(produced.glob("frame-*.jpg"))
+                if not frames:
+                    raise MediaError("video worker returned an empty frames directory")
+                from .studio import encode_room_clip
+
+                encoded = encode_room_clip(
+                    produced,
+                    mp4_path,
+                    reverse=False,
+                    width=VIDEO_WIDTH,
+                    height=VIDEO_HEIGHT,
+                    fps=VIDEO_FPS,
+                )
+                shutil.rmtree(produced, ignore_errors=True)
+            else:
+                if not produced.is_file() or produced.stat().st_size == 0:
+                    raise MediaError("video worker returned an empty or missing file")
+                encoded = encode_h264_mp4(produced, mp4_path)
+                produced.unlink(missing_ok=True)
             clips.append(encoded)
             if encoded is not None and remaining is not None:
                 remaining -= 1

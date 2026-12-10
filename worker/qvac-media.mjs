@@ -280,6 +280,27 @@ async function animate(request) {
   if (typeof request.output !== 'string' || !request.output.trim()) {
     throw new Error('animate requires an output path');
   }
+  const engine = request.engine || process.env.QVAC_VIDEO_ENGINE || 'wan';
+  if (engine === 'world') {
+    const framesDir = `${request.output}.frames`;
+    const tape = Array.isArray(request.tape) && request.tape.length ? request.tape : [['W'], []];
+    const walked = await worldWalk({
+      image: request.image,
+      prompt: `| cinematic | ${request.prompt}`,
+      outputDir: framesDir,
+      tape,
+      width: request.width || 832,
+      height: request.height || 480,
+      seed: request.seed,
+    });
+    return {
+      path: framesDir,
+      framesDir,
+      frames: walked.frames,
+      fps: request.fps || 16,
+      profile: 'abot_world_0_5b',
+    };
+  }
   const modelId = await ensureVideo();
   const initImage = new Uint8Array(readFileSync(request.image));
   const frames = Number.isInteger(request.frames) ? request.frames : 49;
