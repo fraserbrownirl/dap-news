@@ -188,13 +188,11 @@ def clean_source_text(text: str) -> str:
     cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
     paragraphs = []
     for raw_line in cleaned.split("\n"):
-        # Remove bare t.co links (typically X media/quote shortlinks) and standalone URLs.
-        line = _TCO_RE.sub("", raw_line)
+        # Remove bare HTTP(S) links (t.co shortlinks and expanded article URLs)
+        # so narration never reads raw URLs aloud; the URL stays attached to the chunk.
+        line = _URL_RE.sub("", raw_line)
         line = _WS_RE.sub(" ", line).strip()
         if not line:
-            continue
-        # Drop lines that consist solely of a raw URL.
-        if _URL_RE.fullmatch(line):
             continue
         paragraphs.append(line)
     return "\n\n".join(paragraphs).strip()
