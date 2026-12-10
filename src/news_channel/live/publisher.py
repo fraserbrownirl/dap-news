@@ -145,10 +145,13 @@ class CloudflarePublisher:
 
         descriptor = {
             "generation": generation,
-            "default": "en",
+            "default": remote.get("default", "en"),
             "channels": remote["channels"],
             "assets": assets,
         }
+        for key in ("editionAt", "pulse", "room"):
+            if remote.get(key) is not None:
+                descriptor[key] = remote[key]
         if edition is not None:
             root = Path(bundle["artifact_path"])
             documents = {}
