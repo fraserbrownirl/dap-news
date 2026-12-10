@@ -446,3 +446,10 @@ def test_producer_animates_beats_after_image_release_and_shares_clips(tmp_path, 
     reloaded = load_bundle(tmp_path)
     assert video_url in reloaded["media"]
     assert Path(reloaded["media"][video_url]).is_file()
+
+
+def test_sanitize_for_speech_strips_emojis_and_variation_selectors_keeping_accents():
+    from news_channel.live.broadcast import sanitize_for_speech
+
+    raw = "⚠️\uFE0F Alert: 🚨 Café résumé — Acción rápida! \u200D"
+    assert sanitize_for_speech(raw) == "Alert: Café résumé — Acción rápida!"

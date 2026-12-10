@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import shutil
 import subprocess
+import unicodedata
 import wave
 from pathlib import Path
 
@@ -226,6 +228,28 @@ def concatenate_wavs(paths: list[Path], output: Path) -> float:
     return frames / sample_rate
 
 
+_WS_RE = re.compile(r"\s+")
+
+
+def sanitize_for_speech(text: str) -> str:
+    """Strip emojis, variation selectors (e.g. U+FE0F), and format chars that crash TTS.
+
+    Preserves letters, accents/diacritics, digits, and ordinary punctuation across scripts.
+    """
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF:
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("So", "Cf", "Cs", "Co", "Cn"):
+            out.append(" ")
+            continue
+        out.append(ch)
+    cleaned = _WS_RE.sub(" ", "".join(out)).strip()
+    return cleaned or text.strip()
+
+
 def narrate_beats(
     media_worker,
     document: BroadcastDocument,
@@ -240,13 +264,14 @@ def narrate_beats(
     paths: list[Path] = []
     durations: list[float] = []
     for beat in document.beats:
-        key = content_key(language, SPEECH_SAMPLE_RATE, beat.text)
+        spoken = sanitize_for_speech(beat.text)
+        key = content_key(language, SPEECH_SAMPLE_RATE, spoken)
         wav_path = assets_dir / f"{beat.id}-{language}-{key}.wav"
         if not wav_path.is_file():
             response = media_worker.request(
                 {
                     "op": "speak",
-                    "text": beat.text,
+                    "text": spoken,
                     "language": language,
                     "sampleRate": SPEECH_SAMPLE_RATE,
                     "output": str(wav_path),
