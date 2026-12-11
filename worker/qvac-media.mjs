@@ -425,8 +425,10 @@ async function dispatch(request) {
   if (request.op === 'release') {
     if (request.family === 'speech') await releaseSpeech();
     else if (request.family === 'image') await releaseImage();
-    else if (request.family === 'video') await releaseVideo();
-    else if (request.family === 'world') await releaseWorld();
+    else if (request.family === 'video') {
+      await releaseVideo();
+      await releaseWorld();
+    } else if (request.family === 'world') await releaseWorld();
     else {
       await releaseSpeech();
       await releaseImage();

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  ASR_PROFILES,
   InterviewSession,
   extractSpokenSentences,
   isMeaningfulTranscript,
@@ -214,4 +215,27 @@ test('benchmark runner compares llama-3.2-1b and qwen3.5-9b and formats report',
   const report = formatMarkdownReport(results);
   assert.match(report, /llama-3\.2-1b/);
   assert.match(report, /qwen3\.5-9b/);
+});
+
+test('InterviewSession supports QVAC TranscribePsy 25-language European ASR profile', async () => {
+  assert.equal(ASR_PROFILES['transcribepsy-eu'].sdkKey, 'PARAKEET_TRANSCRIBEPSY_250M_EU_Q8_0');
+  let capturedAsr = null;
+  const base = makeFakeRuntime();
+  const runtime = {
+    ...base,
+    async loadModels(opts) {
+      capturedAsr = opts.asrProfileKey;
+      return base.loadModels(opts);
+    },
+  };
+  const session = new InterviewSession({
+    brief: 'European tech interview.',
+    profileKey: 'qwen3.5-9b',
+    asrProfileKey: 'transcribepsy-eu',
+    language: 'de',
+    runtime,
+  });
+  await session.start({ openAsr: false });
+  assert.equal(capturedAsr, 'transcribepsy-eu');
+  await session.close();
 });

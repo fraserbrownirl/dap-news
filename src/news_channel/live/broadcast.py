@@ -229,25 +229,53 @@ def concatenate_wavs(paths: list[Path], output: Path) -> float:
 
 
 _WS_RE = re.compile(r"\s+")
+_UNSUPPORTED_CHAR_RE = re.compile(r"unsupported character U\+(\d+)")
+_TYPOGRAPHY_MAP = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201a": "'",
+        "\u201b": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u201e": '"',
+        "\u201f": '"',
+        "\u00ab": '"',
+        "\u00bb": '"',
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+        "\u2026": "...",
+        "\u00a0": " ",
+    }
+)
+_SAFE_PUNCT = set(".,!?;:'\"()-/%$€£¥&+@#¡¿。、！？：；，「」『』（）؟،")
 
 
 def sanitize_for_speech(text: str) -> str:
-    """Strip emojis, variation selectors (e.g. U+FE0F), and format chars that crash TTS.
+    """Normalize typography and strip symbols/emojis/arrows that crash Supertonic TTS.
 
-    Preserves letters, accents/diacritics, digits, and ordinary punctuation across scripts.
+    Preserves letters, accents/diacritics, digits, and safe punctuation across all
+    31+ Supertonic scripts while stripping emojis (So), math/arrows (Sm like U+8593),
+    and rare punctuation (like double bar U+8214).
     """
+    normalized = text.translate(_TYPOGRAPHY_MAP)
     out: list[str] = []
-    for ch in text:
+    for ch in normalized:
         code = ord(ch)
         if 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF:
             continue
-        cat = unicodedata.category(ch)
-        if cat in ("So", "Cf", "Cs", "Co", "Cn"):
-            out.append(" ")
+        if ch in _SAFE_PUNCT or ch.isspace():
+            out.append(" " if ch.isspace() else ch)
             continue
-        out.append(ch)
+        cat = unicodedata.category(ch)
+        if cat[0] == "L" or cat in ("Nd", "Mn", "Mc"):
+            out.append(ch)
+        else:
+            out.append(" ")
     cleaned = _WS_RE.sub(" ", "".join(out)).strip()
-    return cleaned or text.strip()
+    return cleaned or "News update."
 
 
 def narrate_beats(
@@ -265,20 +293,41 @@ def narrate_beats(
     durations: list[float] = []
     for beat in document.beats:
         spoken = sanitize_for_speech(beat.text)
-        key = content_key(language, SPEECH_SAMPLE_RATE, spoken)
-        wav_path = assets_dir / f"{beat.id}-{language}-{key}.wav"
-        if not wav_path.is_file():
-            response = media_worker.request(
-                {
-                    "op": "speak",
-                    "text": spoken,
-                    "language": language,
-                    "sampleRate": SPEECH_SAMPLE_RATE,
-                    "output": str(wav_path),
-                },
-                timeout=timeout,
-            )
-            wav_path = Path(response["result"]["path"])
+        wav_path: Path | None = None
+        for _attempt in range(4):
+            key = content_key(language, SPEECH_SAMPLE_RATE, spoken)
+            candidate = assets_dir / f"{beat.id}-{language}-{key}.wav"
+            if candidate.is_file():
+                wav_path = candidate
+                break
+            try:
+                response = media_worker.request(
+                    {
+                        "op": "speak",
+                        "text": spoken,
+                        "language": language,
+                        "sampleRate": SPEECH_SAMPLE_RATE,
+                        "output": str(candidate),
+                    },
+                    timeout=timeout,
+                )
+                wav_path = Path(response["result"]["path"])
+                break
+            except WorkerError as err:
+                match = _UNSUPPORTED_CHAR_RE.search(str(err))
+                if not match:
+                    raise
+                bad_code = int(match.group(1))
+                bad_char = chr(bad_code)
+                log.warning(
+                    "Stripping unsupported TTS char U+%d (%r) from beat %s and retrying",
+                    bad_code,
+                    bad_char,
+                    beat.id,
+                )
+                spoken = _WS_RE.sub(" ", spoken.replace(bad_char, " ")).strip() or "News update."
+        if wav_path is None:
+            raise MediaError(f"failed to synthesize beat {beat.id} after stripping unsupported chars")
         paths.append(wav_path)
         durations.append(wav_duration(wav_path))
     return paths, durations
@@ -356,7 +405,7 @@ def animate_beats(
     """
     assets_dir.mkdir(parents=True, exist_ok=True)
     clips: list[Path | None] = []
-    remaining = budget
+    remaining = None if budget is None or budget < 0 else budget
     for beat, still in zip(document.beats, image_paths):
         if remaining is not None and remaining <= 0:
             clips.append(None)

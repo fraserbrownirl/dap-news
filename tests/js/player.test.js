@@ -446,3 +446,35 @@ test('studio transition seeks for late viewers, falls back to destination still,
   assert.equal(document.getElementById('headline').textContent, 'Technology live report');
   assert.equal(audio.paused, false);
 });
+
+
+test('player renders native labels for expanded Supertonic languages and toggles RTL for Arabic', async () => {
+  const app = await boot();
+  const { document } = app.window;
+  const next = channel('generation-multilang');
+  next.channels.de = structuredClone(next.channels.en);
+  next.channels.de.language = 'de';
+  next.channels.de.headline = 'Deutsche Schlagzeile';
+  next.channels.ar = structuredClone(next.channels.en);
+  next.channels.ar.language = 'ar';
+  next.channels.ar.headline = 'عنوان عربي';
+  next.languages = Object.keys(next.channels);
+
+  app.setData(next);
+  await app.timers.at(-1).callback();
+  await settle();
+
+  assert.equal(document.querySelector('#langMenu [data-value="de"]').textContent, 'Deutsch');
+  assert.equal(document.querySelector('#langMenu [data-value="ar"]').textContent, 'العربية');
+
+  document.querySelector('#langMenu [data-value="ar"]').click();
+  await settle();
+  assert.equal(document.getElementById('langLabel').textContent, 'العربية');
+  assert.equal(document.getElementById('headline').dir, 'rtl');
+  assert.equal(document.getElementById('reader').dir, 'rtl');
+
+  document.querySelector('#langMenu [data-value="de"]').click();
+  await settle();
+  assert.equal(document.getElementById('langLabel').textContent, 'Deutsch');
+  assert.equal(document.getElementById('headline').dir, 'ltr');
+});

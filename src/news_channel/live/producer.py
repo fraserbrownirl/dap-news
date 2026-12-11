@@ -4,6 +4,7 @@ import json
 import logging
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .broadcast import (
@@ -139,6 +140,7 @@ def produce_stories(
     follow_links: bool = True,
     prior_sources: dict[str, list[str]] | None = None,
     animate_beats_limit: int = 0,
+    speech_workers: int = 1,
 ) -> dict:
     """Produce one multilingual channel from complete stories.
 
@@ -181,17 +183,40 @@ def produce_stories(
         text_worker.close()
     lap("text_seconds")
 
-    media = media_worker or QvacMediaWorker(worker_path=media_worker_path, timeout=timeout or 600.0)
     narrated: dict[str, list[tuple[list[Path], list[float]]]] = {}
+    if media_worker is None and speech_workers > 1 and len(languages) > 1:
+        # Supertonic 3 runs on CPU (~120 MB); narrate multiple languages in parallel
+        # and close all speech workers before loading GPU image/video models.
+        def _narrate_language(lang: str) -> tuple[str, list[tuple[list[Path], list[float]]], float]:
+            t_lang = time.monotonic()
+            worker = QvacMediaWorker(worker_path=media_worker_path, timeout=timeout or 600.0)
+            try:
+                worker.start()
+                result = [
+                    narrate_beats(worker, documents[lang], assets_dir, timeout, lang)
+                    for documents in story_documents
+                ]
+            finally:
+                worker.close()
+            return lang, result, round(time.monotonic() - t_lang, 1)
+
+        with ThreadPoolExecutor(max_workers=min(speech_workers, len(languages))) as pool:
+            for lang, result, elapsed in pool.map(_narrate_language, languages):
+                narrated[lang] = result
+                timings[f"speech_{lang}_seconds"] = elapsed
+        lap("speech_wall_seconds")
+
+    media = media_worker or QvacMediaWorker(worker_path=media_worker_path, timeout=timeout or 600.0)
     try:
         media.start()
-        for language in languages:
-            narrated[language] = [
-                narrate_beats(media, documents[language], assets_dir, timeout, language)
-                for documents in story_documents
-            ]
-            lap(f"speech_{language}_seconds")
-        media.request({"op": "release", "family": "speech"}, timeout=timeout)
+        if not narrated:
+            for language in languages:
+                narrated[language] = [
+                    narrate_beats(media, documents[language], assets_dir, timeout, language)
+                    for documents in story_documents
+                ]
+                lap(f"speech_{language}_seconds")
+            media.request({"op": "release", "family": "speech"}, timeout=timeout)
         images = []
         for story, documents in zip(stories, story_documents):
             fallback = Path("assets/rooms") / f"{story.room or 'desk'}.jpg"
@@ -199,8 +224,8 @@ def produce_stories(
         media.request({"op": "release", "family": "image"}, timeout=timeout)
         lap("image_seconds")
         videos: list[list[Path | None]] = [[None] * len(paths) for paths in images]
-        if animate_beats_limit > 0:
-            remaining = animate_beats_limit
+        if animate_beats_limit != 0:
+            remaining: int | None = None if animate_beats_limit < 0 else animate_beats_limit
             videos = []
             for documents, story_images in zip(story_documents, images):
                 story_videos = animate_beats(
@@ -211,7 +236,8 @@ def produce_stories(
                     budget=remaining,
                     timeout=timeout,
                 )
-                remaining -= sum(1 for clip in story_videos if clip is not None)
+                if remaining is not None:
+                    remaining -= sum(1 for clip in story_videos if clip is not None)
                 videos.append(story_videos)
             media.request({"op": "release", "family": "video"}, timeout=timeout)
             lap("video_seconds")
@@ -221,7 +247,7 @@ def produce_stories(
     timings["image_fallbacks"] = sum(
         1 for paths in images for path in paths if path.parent != assets_dir
     )
-    if animate_beats_limit > 0:
+    if animate_beats_limit != 0:
         timings["videos"] = sum(1 for paths in videos for clip in paths if clip is not None)
 
     # Copy any room still fallback into assets_dir so the edition directory is

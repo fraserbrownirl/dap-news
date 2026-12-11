@@ -106,7 +106,19 @@ def main(argv: list[str] | None = None, worker_factory=None) -> int:
         "--animate-beats",
         type=int,
         default=0,
-        help="Animate up to N generated beat stills per edition with QVAC Wan 2.1 I2V",
+        help="Animate up to N generated beat stills per edition (-1 animates every beat)",
+    )
+    air_p.add_argument(
+        "--speech-workers",
+        type=int,
+        default=1,
+        help="Concurrent CPU Supertonic 3 speech workers across languages (default: 1)",
+    )
+    air_p.add_argument(
+        "--max-stories-per-edition",
+        type=int,
+        default=0,
+        help="Optional cap on stories per newsroom visit (0 keeps every story in source order)",
     )
     air_p.add_argument(
         "--studio-manifest",

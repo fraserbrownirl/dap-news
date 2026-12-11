@@ -11,7 +11,7 @@ import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { InterviewSession, LLM_PROFILES } from './session.mjs';
+import { ASR_PROFILES, InterviewSession, LLM_PROFILES } from './session.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLIENT_HTML_PATH = join(HERE, 'client.html');
@@ -111,6 +111,7 @@ export function createInterviewServer({
       sendJson(res, 200, {
         ok: true,
         profile: session.profileKey,
+        asrProfile: session.asrProfileKey,
         language: session.language,
         speaking: session.speaking,
         turns: session.turns.length,
@@ -194,6 +195,7 @@ function parseCliArgs(argv) {
     host: '127.0.0.1',
     port: 8790,
     model: 'llama-3.2-1b',
+    asr: 'whisper-tiny',
     briefFile: null,
     brief: '',
     tokenFile: null,
@@ -205,6 +207,7 @@ function parseCliArgs(argv) {
     if (flag === '--host' && next) { args.host = next; i += 1; }
     else if (flag === '--port' && next) { args.port = Number(next); i += 1; }
     else if (flag === '--model' && next) { args.model = next; i += 1; }
+    else if (flag === '--asr' && next) { args.asr = next; i += 1; }
     else if (flag === '--brief-file' && next) { args.briefFile = next; i += 1; }
     else if (flag === '--brief' && next) { args.brief = next; i += 1; }
     else if (flag === '--token-file' && next) { args.tokenFile = next; i += 1; }
@@ -220,6 +223,10 @@ if (isMain) {
     console.error(`Unknown --model ${args.model}. Choose one of: ${Object.keys(LLM_PROFILES).join(', ')}`);
     process.exit(1);
   }
+  if (!ASR_PROFILES[args.asr]) {
+    console.error(`Unknown --asr ${args.asr}. Choose one of: ${Object.keys(ASR_PROFILES).join(', ')}`);
+    process.exit(1);
+  }
   const token = args.tokenFile
     ? readFileSync(args.tokenFile, 'utf8').trim()
     : (process.env.INTERVIEW_TOKEN || '').trim();
@@ -231,6 +238,7 @@ if (isMain) {
   const session = new InterviewSession({
     brief,
     profileKey: args.model,
+    asrProfileKey: args.asr,
     language: args.language,
   });
   await session.start();

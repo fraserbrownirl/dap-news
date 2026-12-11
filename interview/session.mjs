@@ -11,6 +11,21 @@ import { EventEmitter } from 'node:events';
 export const MIC_SAMPLE_RATE = 16000;
 export const TTS_SAMPLE_RATE = 24000;
 
+export const ASR_PROFILES = {
+  'whisper-tiny': {
+    id: 'whisper-tiny',
+    label: 'Whisper Tiny + Silero VAD',
+    sdkKey: 'WHISPER_TINY',
+    useVad: true,
+  },
+  'transcribepsy-eu': {
+    id: 'transcribepsy-eu',
+    label: 'QVAC TranscribePsy 250M EU (25 European languages)',
+    sdkKey: 'PARAKEET_TRANSCRIBEPSY_250M_EU_Q8_0',
+    useVad: true,
+  },
+};
+
 export const LLM_PROFILES = {
   'llama-3.2-1b': {
     id: 'llama-3.2-1b',
@@ -127,13 +142,20 @@ export function buildInterviewerSystemPrompt(brief) {
 export async function createQvacRuntime() {
   const sdk = await import('@qvac/sdk');
   return {
-    async loadModels({ profileKey, language = 'en', vadParams = DEFAULT_VAD_PARAMS }) {
+    async loadModels({
+      profileKey,
+      asrProfileKey = 'whisper-tiny',
+      language = 'en',
+      vadParams = DEFAULT_VAD_PARAMS,
+    }) {
       const profile = LLM_PROFILES[profileKey];
       if (!profile) throw new Error(`unknown LLM profile: ${profileKey}`);
+      const asrProfile = ASR_PROFILES[asrProfileKey];
+      if (!asrProfile) throw new Error(`unknown ASR profile: ${asrProfileKey}`);
       const asrModelId = await sdk.loadModel({
-        modelSrc: sdk.WHISPER_TINY,
+        modelSrc: sdk[asrProfile.sdkKey],
         modelConfig: {
-          vadModelSrc: sdk.VAD_SILERO_5_1_2,
+          ...(asrProfile.useVad ? { vadModelSrc: sdk.VAD_SILERO_5_1_2, vadParams } : {}),
           audioFormat: 'f32le',
           strategy: 'greedy',
           threads: 4,
@@ -142,7 +164,6 @@ export async function createQvacRuntime() {
           suppressBlank: true,
           suppressNst: true,
           temperature: 0.0,
-          vadParams,
         },
       });
       const isQwen = profile.id.startsWith('qwen');
@@ -213,6 +234,7 @@ export class InterviewSession extends EventEmitter {
   constructor({
     brief,
     profileKey = 'llama-3.2-1b',
+    asrProfileKey = 'whisper-tiny',
     language = 'en',
     bargeInRmsThreshold = 0.08,
     runtime = null,
@@ -221,8 +243,12 @@ export class InterviewSession extends EventEmitter {
     if (!LLM_PROFILES[profileKey]) {
       throw new Error(`unknown profile: ${profileKey} (valid: ${Object.keys(LLM_PROFILES).join(', ')})`);
     }
+    if (!ASR_PROFILES[asrProfileKey]) {
+      throw new Error(`unknown ASR profile: ${asrProfileKey} (valid: ${Object.keys(ASR_PROFILES).join(', ')})`);
+    }
     this.brief = brief || '';
     this.profileKey = profileKey;
+    this.asrProfileKey = asrProfileKey;
     this.language = language;
     this.bargeInRmsThreshold = bargeInRmsThreshold;
     this.runtime = runtime;
@@ -245,6 +271,7 @@ export class InterviewSession extends EventEmitter {
     if (!this.runtime) this.runtime = await createQvacRuntime();
     this.models = await this.runtime.loadModels({
       profileKey: this.profileKey,
+      asrProfileKey: this.asrProfileKey,
       language: this.language,
     });
     if (openAsr && this.runtime.openAsrStream) {

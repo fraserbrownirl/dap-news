@@ -451,5 +451,58 @@ def test_producer_animates_beats_after_image_release_and_shares_clips(tmp_path, 
 def test_sanitize_for_speech_strips_emojis_and_variation_selectors_keeping_accents():
     from news_channel.live.broadcast import sanitize_for_speech
 
-    raw = "⚠️\uFE0F Alert: 🚨 Café résumé — Acción rápida! \u200D"
-    assert sanitize_for_speech(raw) == "Alert: Café résumé — Acción rápida!"
+    raw = "⚠️\uFE0F Alert: 🚨 Café résumé — Acción rápida! \u200D ‖ ↑ → 日本語 العربية हिन्दी"
+    cleaned = sanitize_for_speech(raw)
+    assert cleaned == "Alert: Café résumé - Acción rápida! 日本語 العربية हिन्दी"
+    assert "\u2016" not in cleaned and "\u2191" not in cleaned
+
+
+def test_narrate_beats_retries_on_unsupported_tts_codepoint(tmp_path):
+    class RejectingOnceMedia(FakeMedia):
+        def __init__(self):
+            super().__init__()
+            self.rejected = False
+
+        def request(self, payload, timeout=None):
+            if payload["op"] == "speak" and not self.rejected and "#" in payload["text"]:
+                self.rejected = True
+                raise WorkerError("supertonic.synthesize: unsupported character U+35")
+            return super().request(payload, timeout=timeout)
+
+    doc = BroadcastDocument(
+        story_id="s1",
+        url="https://example.test/1",
+        headline="H",
+        caption="C",
+        language="en",
+        beats=[VisualBeat("s1-b0", 0, 0, "Tag #InfoSec live.", "Scene")],
+    )
+    media = RejectingOnceMedia()
+    paths, durations = narrate_beats(media, doc, tmp_path)
+    assert len(paths) == 1 and durations == [1.0]
+    assert "#" not in media.requests[-1]["text"]
+
+
+def test_producer_animates_all_beats_when_limit_is_negative_one(tmp_path, monkeypatch):
+    from news_channel.live import broadcast
+    from news_channel.live.producer import produce_stories
+    from news_channel.live.types import Story
+
+    def fake_encode(raw_video: Path, output: Path) -> Path:
+        output.write_bytes(b"mp4-bytes")
+        return output
+
+    monkeypatch.setattr(broadcast, "encode_h264_mp4", fake_encode)
+    media = StartableMedia()
+    story = Story("robotics-04", "Robot", "Summary", "https://example.test/original", room="technology")
+    bundle = produce_stories(
+        [story],
+        tmp_path,
+        ["en", "es"],
+        text_worker=text_worker(),
+        media_worker=media,
+        animate_beats_limit=-1,
+    )
+    for timeline in bundle["channels"].values():
+        assert all(beat.get("video", "").endswith(".mp4") for beat in timeline["beats"])
+    assert len([r for r in media.requests if r["op"] == "animate"]) == 2

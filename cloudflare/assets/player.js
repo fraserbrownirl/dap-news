@@ -3,7 +3,45 @@
   const el = (id) => document.getElementById(id);
   const screen = el("screen");
   const audio = el("audio");
-  const labels = { en: "English", es: "Español", fr: "Français" };
+  const labels = {
+    en: "English",
+    es: "Español",
+    fr: "Français",
+    de: "Deutsch",
+    it: "Italiano",
+    pt: "Português",
+    nl: "Nederlands",
+    pl: "Polski",
+    ru: "Русский",
+    uk: "Українська",
+    tr: "Türkçe",
+    ar: "العربية",
+    hi: "हिन्दी",
+    ja: "日本語",
+    ko: "한국어",
+    id: "Bahasa Indonesia",
+    vi: "Tiếng Việt",
+    el: "Ελληνικά",
+    cs: "Čeština",
+    da: "Dansk",
+    sv: "Svenska",
+    fi: "Suomi",
+    hu: "Magyar",
+    ro: "Română",
+    bg: "Български",
+    hr: "Hrvatski",
+    sk: "Slovenčina",
+    sl: "Slovenščina",
+    et: "Eesti",
+    lt: "Lietuvių",
+    lv: "Latviešu",
+    zh: "中文",
+    sw: "Kiswahili",
+    he: "עברית",
+    no: "Norsk",
+    ms: "Bahasa Melayu",
+  };
+  const RTL_LANGUAGES = new Set(["ar", "he"]);
   let timeline = null;
   let channelData = null;
   let currentLanguage = "en";
@@ -423,6 +461,14 @@
       timeline = target;
       updateLanguageMenu(data.channels);
       el("langLabel").textContent = labels[language] || language;
+      const textDir = RTL_LANGUAGES.has(language) ? "rtl" : "ltr";
+      ["reader", "headline", "storyText"].forEach((id) => {
+        const node = el(id);
+        if (node) {
+          node.dir = textDir;
+          node.lang = language;
+        }
+      });
       document.querySelectorAll("#langMenu [data-value]").forEach((option) => {
         option.setAttribute("aria-selected", String(option.dataset.value === language));
       });

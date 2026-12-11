@@ -209,12 +209,16 @@ def run_air(args, config) -> int:
             bundle = load_bundle(directory)
             bundle["artifact_path"] = str(directory)
         else:
+            max_stories = getattr(args, "max_stories_per_edition", 0)
+            selected_items = (
+                list(edition.items[:max_stories]) if max_stories and max_stories > 0 else list(edition.items)
+            )
             prior_sources = {
                 item.id: queue.prior_story_sources(edition.pulse, item.id)
-                for item in edition.items
+                for item in selected_items
             }
             bundle = produce_stories(
-                list(edition.items),
+                selected_items,
                 directory,
                 languages,
                 timeout=args.timeout,
@@ -222,8 +226,9 @@ def run_air(args, config) -> int:
                 fetch_remote=getattr(args, "fetch_sources", True),
                 prior_sources=prior_sources,
                 animate_beats_limit=getattr(args, "animate_beats", 0),
+                speech_workers=max(1, getattr(args, "speech_workers", 1)),
             )
-            for item in edition.items:
+            for item in selected_items:
                 urls = [item.url, *item.also]
                 queue.record_story_sources(edition.pulse, item.id, urls)
         bundle.update(

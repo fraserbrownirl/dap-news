@@ -280,13 +280,54 @@ Rules:
 - A visual_brief never asks for written words: no headlines, titles, captions, labels, signs, banners, slogans, logos, quoted text, charts, diagrams, infographics, or side-by-side comparison panels. Screens and documents may appear in the background but are never the subject.`;
 }
 
+const LANGUAGE_NAMES = {
+  en: 'English',
+  es: 'Spanish',
+  fr: 'French',
+  de: 'German',
+  it: 'Italian',
+  pt: 'Portuguese',
+  nl: 'Dutch',
+  pl: 'Polish',
+  ru: 'Russian',
+  uk: 'Ukrainian',
+  tr: 'Turkish',
+  ar: 'Arabic',
+  hi: 'Hindi',
+  ja: 'Japanese',
+  ko: 'Korean',
+  id: 'Indonesian',
+  vi: 'Vietnamese',
+  el: 'Greek',
+  cs: 'Czech',
+  da: 'Danish',
+  sv: 'Swedish',
+  fi: 'Finnish',
+  hu: 'Hungarian',
+  ro: 'Romanian',
+  bg: 'Bulgarian',
+  hr: 'Croatian',
+  sk: 'Slovak',
+  sl: 'Slovenian',
+  et: 'Estonian',
+  lt: 'Lithuanian',
+  lv: 'Latvian',
+  zh: 'Chinese',
+  sw: 'Swahili',
+  he: 'Hebrew',
+  no: 'Norwegian',
+  ms: 'Malay',
+};
+
 function localizePrompt(req, previousError) {
   const retry = previousError
     ? `\nYour previous response was invalid: ${previousError}\nRespond again with ONLY the JSON object.`
     : '';
+  const code = String(req.language || 'es').trim().toLowerCase();
+  const targetName = LANGUAGE_NAMES[code] ? `${LANGUAGE_NAMES[code]} (${code})` : code;
   const beats = Array.isArray(req.beats) ? req.beats : [];
   const lines = beats.map((beat, i) => `${i + 1}. "${String(beat.text ?? '').replace(/"/g, '\\"')}"`);
-  return `Localize broadcast news copy into the target language "${req.language || 'es'}".${retry}
+  return `Localize broadcast news copy into the target language ${targetName}.${retry}
 
 English headline: "${req.headline}"
 English caption: "${req.caption}"
@@ -303,7 +344,7 @@ Respond with ONLY one JSON object — no markdown fences, no commentary — with
 Rules:
 - Produce exactly ${beats.length} localized beat texts, one per English beat, in the same order.
 - Do not reorder, merge, split, add, or remove beats.
-- Translate EVERY sentence of every beat completely and faithfully into ${req.language || 'es'}. Translation is NOT a summary: do not shorten, condense, or omit details.
+- Translate EVERY sentence of every beat completely and faithfully into ${targetName}. Translation is NOT a summary: do not shorten, condense, or omit details.
 - Keep proper names, handles, and product names appropriate for the target language; translate everything else.`;
 }
 
