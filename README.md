@@ -154,12 +154,12 @@ await unloadModel({ modelId: id });
 | Stage | Model | SDK constant | Role |
 |---|---|---|---|
 | Chunking & localization | **Qwen3.5 9B** (Q4_K_M) | `QWEN3_5_9B_MULTIMODAL_Q4_K_M` | Groups verbatim source sentences (post, linked page, and `also` posts in order) into unbounded visual chunks with wordless briefs (`op: "chunk"`, or legacy `--no-verbatim` rewrite), then translates the full text to `es`/`fr` without summarizing. |
-| Speech | **Supertonic 3** (Q8_0) | `TTS_MULTILINGUAL_SUPERTONIC3_Q8_0` | Synthesizes 24 kHz mono WAV per beat in `en`, `es`, `fr` (`voice: F1`, 5 inference steps). |
+| Speech | **Supertonic 3** (Q8_0) | `TTS_MULTILINGUAL_SUPERTONIC3_Q8_0` | Synthesizes 24 kHz mono WAV per beat across Supertonic 3's 31 languages (`voice: F1`, 5 inference steps), parallelizable across languages with `--speech-workers N`. |
 | Beat illustrations | **FLUX.2 Klein 4B** (Q4_0 + VAE) | `FLUX_2_KLEIN_4B_Q4_0`, `FLUX_2_KLEIN_4B_VAE` | Generates 768×768 editorial illustrations in 4 distilled steps (`guidance: 3.5`, `cfgScale: 1`), encoded to WebP (`quality 82`). |
 | Image text encoder | **Qwen3 4B** (Q4_K_M) | `QWEN3_4B_Q4_K_M` | Conditions FLUX.2 prompts inside `sdcpp-generation`. |
-| Animated beats (optional) | **Wan 2.1 I2V 14B** (Q4_K_M) | `WAN2_1_I2V_14B_480P_Q4_K_M` | Optional post-image pass (`--animate-beats N`) generating 832×480 49-frame 16 fps silent H.264 MP4 loops shared across languages; still remains poster and fallback. |
+| Animated beats (optional) | **ABot-World 0.5B** (`QVAC_VIDEO_ENGINE=world`) or **Wan 2.1 I2V 14B** | `ABOT_WORLD_0_5B_Q8_0`, `WAN2_1_I2V_14B_480P_Q4_K_M` | Optional post-image pass (`--animate-beats N`, or `-1` for every beat) generating silent H.264 MP4 motion loops shared across languages; still remains poster and fallback. |
 | Studio transitions (one-off) | **ABot-World 0.5B** (Q8_0) | `ABOT_WORLD_0_5B_Q8_0` | One-off `news-channel studio` generator steering empty newsroom departures and reversed arrivals into silent room-pair MP4s under `keep/studio/`. |
-| Live interview (off-channel) | **Whisper Tiny + Silero VAD + Llama 3.2 1B / Qwen3.5 9B + Supertonic 3** | `WHISPER_TINY`, `VAD_SILERO_5_1_2`, `LLAMA_3_2_1B_INST_Q4_0` | Private authenticated interview studio (`interview/`) with streaming audio and barge-in cancellation; never mounted on the public channel. |
+| Live interview (off-channel) | **Whisper Tiny / TranscribePsy2 EU + Silero VAD + Llama 3.2 1B / Qwen3.5 9B + Supertonic 3** | `WHISPER_TINY`, `PARAKEET_TRANSCRIBEPSY_250M_EU_Q8_0`, `VAD_SILERO_5_1_2`, `LLAMA_3_2_1B_INST_Q4_0` | Private authenticated interview studio (`interview/`, `--asr whisper-tiny|transcribepsy-eu`) with streaming audio and barge-in cancellation; never mounted on the public channel. |
 
 **Worker protocol & memory discipline:**
 - Python never loads weights. `QvacWorker` and `QvacMediaWorker` exchange one JSON object per line over stdin/stdout (`op`: `write`, `localize`, `speak`, `plate`, `release`), with logs on stderr, per-child waiter isolation, deadlines, and clean process teardown.
@@ -470,7 +470,7 @@ Player behavior contract:
 
 - Narration is one range-capable AAC (`.m4a`) file per language per edition; beat illustrations are WebP (falling back to WAV/PNG if FFmpeg is missing or fails). Audio-only HLS, moving playlists, `hls.js`, and HLS sequence counters are unbuilt PRD targets.
 - Verbatim source-first reading (`--verbatim`, `--fetch-sources` on by default) reads full source posts, linked pages, `also` posts, and appended updates sentence-by-sentence with per-chunk `author`/`url` provenance; pass `--no-verbatim` for the legacy 1–2 beat summary mode.
-- Optional beat animation (`--animate-beats N`), one-off studio transition packs (`news-channel studio --rooms desk,technology|all`), and the private off-channel live interview studio (`interview/server.mjs`, `interview/client.html`, `interview/benchmark.mjs`) are implemented and gated off by default until verified on staging and GPU hardware.
+- Optional beat animation (`--animate-beats N`, or `-1` for every beat, with `QVAC_VIDEO_ENGINE=world|wan`), parallel CPU speech (`--speech-workers N`), visit story cap (`--max-stories-per-edition N`), one-off studio transition packs (`news-channel studio --rooms desk,technology|all`, live under `keep/studio/studio-v1/`), and the private off-channel live interview studio (`interview/server.mjs`, `interview/client.html`, `interview/benchmark.mjs`) are implemented; the player includes native labels for all 31 Supertonic 3 + 5 Chatterbox languages plus RTL support (`ar`, `he`).
 - English, Spanish, and French are enabled. Any African language requires both a configured TranslatePsy pair and a working QVAC speech profile before appearing in the picker.
 - Full-screen was deliberately removed in the accepted UI handoff.
 - The production path never includes semantic judging, transcription review, image-quality models, routine human approval, or per-viewer inference.
