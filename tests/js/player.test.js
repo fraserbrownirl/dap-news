@@ -360,6 +360,8 @@ test('optional beat video loops in sync with narration, survives language switch
   assert.equal(plate.src, 'https://media.test/first.png');
   assert.equal(video.hidden, false);
   assert.equal(video.src, 'https://media.test/beat0.mp4');
+  assert.equal(video.loop, false);
+  assert.equal(video.playbackRate, 0.65);
   assert.equal(video.paused, false);
 
   // Pausing audio pauses the clip; resuming plays it again.
@@ -370,15 +372,30 @@ test('optional beat video loops in sync with narration, survives language switch
   await settle();
   assert.equal(video.paused, false);
 
-  // Language switch keeps the shared clip attached.
+  // Once the opening glide ends, it settles on the final frame with subtle drift
+  // and does not restart on pause/resume or language switch.
+  video.pause();
+  video.dispatchEvent(new app.window.Event('ended'));
+  assert.equal(video.classList.contains('settled'), true);
+  document.getElementById('play').click();
+  await settle();
+  assert.equal(video.classList.contains('paused'), true);
+  document.getElementById('play').click();
+  await settle();
+  assert.equal(video.classList.contains('paused'), false);
+  assert.equal(video.paused, true);
+
+  // Language switch keeps the shared settled clip attached without restarting.
   document.querySelector('#langMenu [data-value="es"]').click();
   await settle();
   assert.equal(video.hidden, false);
   assert.equal(video.src, 'https://media.test/beat0.mp4');
+  assert.equal(video.classList.contains('settled'), true);
 
   // Video error hides the clip and leaves the still visible.
   video.dispatchEvent(new app.window.Event('error'));
   assert.equal(video.hidden, true);
+  assert.equal(video.classList.contains('settled'), false);
   assert.equal(plate.src, 'https://media.test/first.png');
 
   // Moving to beat 1 (no video) keeps clip hidden and swaps still (es beat 0 ends at 20s).

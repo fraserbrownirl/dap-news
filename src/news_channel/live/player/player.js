@@ -64,6 +64,8 @@
   let nextEdition = null;
   let activeTransition = null;
   let prefetchedGeneration = null;
+  let clipSettled = false;
+  const BEAT_CLIP_RATE = 0.65;
 
   function fail(message, reconnecting = false) {
     connectionError = reconnecting;
@@ -165,13 +167,23 @@
 
   function hideClip() {
     const clip = el("plateVideo");
+    clipSettled = false;
     if (!clip) return;
     clip.pause();
+    clip.classList.remove("settled", "paused");
     clip.hidden = true;
     if (clip.getAttribute("src")) {
       clip.removeAttribute("src");
       clip.load();
     }
+  }
+
+  function settleClip() {
+    const clip = el("plateVideo");
+    if (!clip || clip.hidden || activeTransition) return;
+    clipSettled = true;
+    clip.classList.add("settled");
+    clip.classList.toggle("paused", audio.paused);
   }
 
   function syncClipPlayback() {
@@ -182,11 +194,20 @@
       else clip.pause();
       return;
     }
+    if (clipSettled) {
+      clip.classList.toggle("paused", audio.paused);
+      return;
+    }
     if (audio.paused) clip.pause();
     else clip.play().catch(() => {});
   }
 
-  function showImage(src, caption, videoSrc = null, { loop = true, seekTo = null } = {}) {
+  function showImage(
+    src,
+    caption,
+    videoSrc = null,
+    { loop = false, seekTo = null, playbackRate = BEAT_CLIP_RATE } = {},
+  ) {
     const plate = el("plate");
     plate.alt = caption || "";
     const previous = plate.getAttribute("src");
@@ -204,8 +225,14 @@
       clip.poster = src || "";
       const changed = clip.getAttribute("src") !== videoSrc;
       if (changed) {
+        clipSettled = false;
+        clip.classList.remove("settled", "paused");
+        clip.defaultPlaybackRate = playbackRate;
+        clip.playbackRate = playbackRate;
         clip.src = videoSrc;
         clip.load();
+      } else {
+        clip.playbackRate = playbackRate;
       }
       if (typeof seekTo === "number" && seekTo > 0) {
         const applySeek = () => {
@@ -226,8 +253,7 @@
     if (!transition?.active) {
       if (!activeTransition) return;
       activeTransition = null;
-      const clip = el("plateVideo");
-      if (clip) clip.loop = true;
+      clipSettled = false;
       currentBeat = null;
       return;
     }
@@ -244,7 +270,7 @@
       transition.still || "",
       `Moving to ${roomTitle(transition.to)}`,
       transition.video || null,
-      { loop: false, seekTo: needSeek ? (transition.position || 0) : null },
+      { loop: false, seekTo: needSeek ? (transition.position || 0) : null, playbackRate: 1 },
     );
     if (transition.generation && prefetchedGeneration !== transition.generation) {
       prefetchedGeneration = transition.generation;
@@ -734,6 +760,7 @@
   });
   el("plate").addEventListener("load", () => requestAnimationFrame(settlePlate));
   el("plate").addEventListener("error", settlePlate);
+  el("plateVideo")?.addEventListener("ended", settleClip);
   el("plateVideo")?.addEventListener("error", hideClip);
   document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMenu(true); });
   document.addEventListener("click", (event) => {
