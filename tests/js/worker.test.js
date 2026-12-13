@@ -682,6 +682,9 @@ test('rolling 24-hour newsroom wheel rotates across aired editions and yields to
     const liveC = await (await coordinator.fetch(new Request('https://coordinator/channel?view=status'))).json();
     assert.equal(liveC.generation, 'world-c');
     assert.equal(liveC.replay, false);
+    assert.equal(liveC.stats.editions, 3);
+    assert.ok(liveC.stats.totalSavedUsd > 0);
+    assert.equal(liveC.stats.last24hSavedUsd, liveC.stats.totalSavedUsd);
   } finally {
     Date.now = origNow;
   }

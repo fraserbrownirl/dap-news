@@ -19,6 +19,86 @@ function json(data, status = 200) {
 const ENCODER = new TextEncoder();
 const WHEEL_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_WHEEL_SIZE = 24;
+const CLOUD_RATES = {
+  ttsPer1kChars: 0.20,
+  videoPerClip: 0.25,
+  imagePerStill: 0.04,
+  llmInputPer1M: 3.00,
+  llmOutputPer1M: 15.0,
+};
+
+function computeEditionSavings(descriptor) {
+  const channels = descriptor?.channels;
+  if (!channels || typeof channels !== 'object') {
+    return { savedUsd: 0, languages: 0, images: 0, videos: 0 };
+  }
+  const languages = Object.keys(channels);
+  const source = channels[descriptor.default] ? descriptor.default : languages[0];
+  const images = new Set();
+  const videos = new Set();
+  let voicedChars = 0;
+  let sourceChars = 0;
+  let translatedChars = 0;
+  for (const lang of languages) {
+    for (const beat of channels[lang]?.beats || []) {
+      const chars = String(beat?.text || '').trim().length;
+      voicedChars += chars;
+      if (lang === source) sourceChars += chars;
+      else translatedChars += chars;
+      if (beat?.image) images.add(beat.image);
+      if (beat?.video) videos.add(beat.video);
+    }
+  }
+  const ttsCost = (voicedChars / 1000) * CLOUD_RATES.ttsPer1kChars;
+  const llmOutTokens = (sourceChars + translatedChars) / 4;
+  const llmInTokens = (sourceChars * 3 + translatedChars * 1.5) / 4;
+  const llmCost = (llmInTokens / 1e6) * CLOUD_RATES.llmInputPer1M
+    + (llmOutTokens / 1e6) * CLOUD_RATES.llmOutputPer1M;
+  const imageCost = images.size * CLOUD_RATES.imagePerStill;
+  const videoCost = videos.size * CLOUD_RATES.videoPerClip;
+  return {
+    savedUsd: Number((ttsCost + llmCost + imageCost + videoCost).toFixed(2)),
+    languages: languages.length,
+    images: images.size,
+    videos: videos.size,
+  };
+}
+
+function recordStats(stats, descriptor, now) {
+  const base = stats && typeof stats === 'object'
+    ? {
+      editions: Number(stats.editions) || 0,
+      totalSavedUsd: Number(stats.totalSavedUsd) || 0,
+      recent: Array.isArray(stats.recent) ? [...stats.recent] : [],
+      seen: Array.isArray(stats.seen) ? [...stats.seen] : [],
+    }
+    : { editions: 0, totalSavedUsd: 0, recent: [], seen: [] };
+  const gen = descriptor?.generation;
+  if (!gen || base.seen.includes(gen)) return base;
+  const { savedUsd } = computeEditionSavings(descriptor);
+  base.editions += 1;
+  base.totalSavedUsd = Number((base.totalSavedUsd + savedUsd).toFixed(2));
+  base.seen = [...base.seen, gen].slice(-500);
+  base.recent = base.recent
+    .filter((entry) => entry && entry.generation !== gen && now - entry.publishedAt <= WHEEL_TTL_MS);
+  base.recent.push({ generation: gen, publishedAt: now, savedUsd });
+  return base;
+}
+
+function summarizeStats(stats, now) {
+  if (!stats || typeof stats !== 'object') return null;
+  const recent = Array.isArray(stats.recent)
+    ? stats.recent.filter((entry) => entry && now - entry.publishedAt <= WHEEL_TTL_MS)
+    : [];
+  const last24hSavedUsd = Number(
+    recent.reduce((sum, entry) => sum + (Number(entry.savedUsd) || 0), 0).toFixed(2),
+  );
+  return {
+    editions: Number(stats.editions) || 0,
+    totalSavedUsd: Number((Number(stats.totalSavedUsd) || 0).toFixed(2)),
+    last24hSavedUsd,
+  };
+}
 
 function updateWheel(wheel, edition, now) {
   const list = Array.isArray(wheel) ? wheel : [];
@@ -341,11 +421,13 @@ export class ChannelCoordinator {
     const pending = await this.ctx.storage.get('pending');
     const wheel = await this.ctx.storage.get('wheel');
     const wheelNext = await this.ctx.storage.get('wheelNext');
+    const stats = await this.ctx.storage.get('stats');
     await this.writeJSON('recovery/state.json', {
       current: current || null,
       pending: pending || null,
       wheel: Array.isArray(wheel) ? wheel : [],
       wheelNext: wheelNext || null,
+      stats: stats || null,
     });
   }
 
@@ -356,6 +438,7 @@ export class ChannelCoordinator {
       if (recovered.pending) await this.ctx.storage.put('pending', recovered.pending);
       if (Array.isArray(recovered.wheel)) await this.ctx.storage.put('wheel', recovered.wheel);
       if (recovered.wheelNext) await this.ctx.storage.put('wheelNext', recovered.wheelNext);
+      if (recovered.stats) await this.ctx.storage.put('stats', recovered.stats);
       return recovered;
     }
     const emergency = await this.readJSON('recovery/emergency.json');
@@ -363,6 +446,41 @@ export class ChannelCoordinator {
       const current = { ...emergency, started: Date.now(), replayCount: 1 };
       await this.ctx.storage.put('current', current);
       return { current, pending: null };
+    }
+    return null;
+  }
+
+  // Compute cumulative stats once in memory from committed R2 descriptors when
+  // upgrading an existing channel without writing coordinator storage on reads.
+  async loadBootstrapStats(now) {
+    if (this.bootstrapStats) return this.bootstrapStats;
+    if (typeof this.env?.MEDIA?.list !== 'function') return null;
+    try {
+      let stats = { editions: 0, totalSavedUsd: 0, recent: [], seen: [] };
+      let cursor;
+      let pages = 0;
+      do {
+        const page = await this.env.MEDIA.list({ prefix: 'descriptors/', cursor, limit: 100 });
+        for (const obj of page?.objects || []) {
+          const descriptor = await this.readJSON(obj.key);
+          if (!descriptor?.generation || !descriptor?.channels) continue;
+          const uploadedMs = obj.uploaded instanceof Date
+            ? obj.uploaded.getTime()
+            : (obj.uploaded ? Date.parse(obj.uploaded) : NaN);
+          const ts = Number.isFinite(uploadedMs)
+            ? uploadedMs
+            : (Date.parse(descriptor.editionAt || '') || now);
+          stats = recordStats(stats, descriptor, ts);
+        }
+        cursor = page?.truncated ? page.cursor : undefined;
+        pages += 1;
+      } while (cursor && pages < 5);
+      if (stats.editions > 0) {
+        this.bootstrapStats = stats;
+        return stats;
+      }
+    } catch {
+      // Never block status reads if listing descriptors fails.
     }
     return null;
   }
@@ -537,6 +655,10 @@ export class ChannelCoordinator {
       const existingWheel = await this.ctx.storage.get('wheel');
       const wheel = updateWheel(existingWheel, edition, now);
       await this.ctx.storage.put('wheel', wheel);
+      const existingStats = (await this.ctx.storage.get('stats')) || (await this.loadBootstrapStats(now));
+      const updatedStats = recordStats(existingStats, body, now);
+      this.bootstrapStats = updatedStats;
+      await this.ctx.storage.put('stats', updatedStats);
       if (!current) {
         await this.ctx.storage.put('current', edition);
         await this.ctx.storage.delete('wheelNext');
@@ -655,6 +777,7 @@ export class ChannelCoordinator {
     const narrationStart = scheduled ? (scheduled.narrationStart ?? scheduled.available) : null;
     const inTransition = Boolean(scheduled?.transition && now >= transitionStart && now < narrationStart);
     const maxPos = editionDuration(current.channels);
+    const storedStats = (await this.ctx.storage.get('stats')) || (await this.loadBootstrapStats(now));
     const response = {
       status: 'live',
       generation: current.generation,
@@ -666,6 +789,7 @@ export class ChannelCoordinator {
       room: current.room,
       sourceNotes: current.sourceNotes,
       languages: Object.keys(current.channels),
+      stats: summarizeStats(storedStats, now),
       // The edition scheduled to follow this one (fresh pending or 24-hour wheel rerun).
       next: scheduled
         ? {

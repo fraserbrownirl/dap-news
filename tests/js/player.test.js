@@ -121,9 +121,11 @@ test('entry hides replay state and polls lightweight status', async () => {
   assert.equal(source.getAttribute('href'), 'https://x.com/source/status/1');
   assert.equal(source.target, '_blank');
   assert.equal(document.getElementById('byline').textContent, '@source');
-  assert.equal(document.getElementById('metricVoiced').textContent, '8');
-  assert.equal(document.getElementById('metricTranslated').textContent, '4');
+  assert.equal(document.getElementById('metricVoiced').textContent, '50s');
+  assert.equal(document.getElementById('metricTranslated').textContent, '25 ch');
   assert.equal(document.getElementById('metricImages').textContent, '2');
+  assert.equal(document.getElementById('metricVideos').textContent, '0');
+  assert.match(document.getElementById('metricSaved').textContent, /^\$0 API · ~\$/);
   assert.deepEqual(app.requests, ['/api/channel?view=status', '/api/channel?generation=generation-1']);
   const delay = app.timers.at(-1).delay;
   assert.ok(delay >= 24000 && delay <= 36000, `status poll every ~30s, got ${delay}`);
@@ -358,6 +360,8 @@ test('optional beat video loops in sync with narration, survives language switch
   await settle();
 
   assert.equal(plate.src, 'https://media.test/first.png');
+  assert.equal(document.getElementById('metricVideos').textContent, '1');
+  assert.equal(document.getElementById('metricVideosCloud').textContent, 'vs ~$0.25 cloud');
   assert.equal(video.hidden, false);
   assert.equal(video.src, 'https://media.test/beat0.mp4');
   assert.equal(video.loop, false);
@@ -494,4 +498,16 @@ test('player renders native labels for expanded Supertonic languages and toggles
   await settle();
   assert.equal(document.getElementById('langLabel').textContent, 'Deutsch');
   assert.equal(document.getElementById('headline').dir, 'ltr');
+});
+
+test('status stats render cumulative and last-24h cloud savings headline', async () => {
+  const app = await boot();
+  const { document } = app.window;
+  const next = channel('generation-1');
+  next.stats = { editions: 12, totalSavedUsd: 482.6, last24hSavedUsd: 164.2 };
+  app.setData(next);
+  await app.timers.at(-1).callback();
+  await settle();
+
+  assert.equal(document.getElementById('metricSaved').textContent, '~$483 saved ($164 / 24h)');
 });

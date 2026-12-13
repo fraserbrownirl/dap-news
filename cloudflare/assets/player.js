@@ -64,6 +64,8 @@
   let nextEdition = null;
   let activeTransition = null;
   let prefetchedGeneration = null;
+  let channelStats = null;
+  let lastEditionSavedUsd = 0;
   let clipSettled = false;
   const BEAT_CLIP_RATE = 0.65;
 
@@ -278,8 +280,37 @@
     }
   }
 
-  function wordCount(text) {
-    return (String(text || "").match(/\S+/g) || []).length;
+  // Conservative published public cloud API list prices (USD) for nominal cost-saving estimates.
+  const CLOUD_RATES = {
+    ttsPer1kChars: 0.20,  // ElevenLabs Multilingual API (~$0.18-$0.30 / 1K chars)
+    videoPerClip: 0.25,   // Commercial I2V API (Runway / Kling / Luma ~$0.25-$0.50 / clip)
+    imagePerStill: 0.04,  // FLUX Pro / OpenAI image API (~$0.04 / image)
+    llmInputPer1M: 3.00,  // Frontier LLM (~$3 / 1M input tokens)
+    llmOutputPer1M: 15.0, // Frontier LLM (~$15 / 1M output tokens)
+  };
+
+  function formatDurationCompact(seconds) {
+    const total = Math.max(0, Math.round(seconds || 0));
+    const hours = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    if (hours > 0) return `${hours}h ${mins}m`;
+    if (mins > 0) return `${mins}m ${secs ? `${secs}s` : ""}`.trim();
+    return `${secs}s`;
+  }
+
+  function formatCompactCount(value) {
+    if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+    if (value >= 10_000) return `${Math.round(value / 1000)}K`;
+    if (value >= 1_000) return `${(value / 1000).toFixed(1)}K`;
+    return value.toLocaleString();
+  }
+
+  function formatUsd(amount) {
+    if (!Number.isFinite(amount) || amount <= 0) return "$0";
+    if (amount >= 10) return `$${Math.round(amount).toLocaleString()}`;
+    if (amount >= 0.05) return `$${amount.toFixed(2)}`;
+    return "<$0.05";
   }
 
   function updateMetrics(data) {
@@ -288,19 +319,62 @@
     const languages = Object.keys(data.channels);
     const source = data.channels[data.default] ? data.default : languages[0];
     const images = new Set();
-    let voiced = 0;
-    let translated = 0;
+    const videos = new Set();
+    let totalAudioSeconds = 0;
+    let voicedChars = 0;
+    let sourceChars = 0;
+    let translatedChars = 0;
     for (const language of languages) {
-      for (const beat of data.channels[language].beats || []) {
-        const words = wordCount(beat.text);
-        voiced += words;
-        if (language !== source) translated += words;
+      const channel = data.channels[language];
+      totalAudioSeconds += Number(channel?.duration) || 0;
+      for (const beat of channel?.beats || []) {
+        const chars = String(beat.text || "").trim().length;
+        voicedChars += chars;
+        if (language === source) sourceChars += chars;
+        else translatedChars += chars;
         if (beat.image) images.add(beat.image);
+        if (beat.video) videos.add(beat.video);
       }
     }
-    el("metricVoiced").textContent = voiced.toLocaleString();
-    el("metricTranslated").textContent = translated.toLocaleString();
+    const ttsCost = (voicedChars / 1000) * CLOUD_RATES.ttsPer1kChars;
+    const llmOutTokens = (sourceChars + translatedChars) / 4;
+    const llmInTokens = (sourceChars * 3 + translatedChars * 1.5) / 4;
+    const llmCost = (llmInTokens / 1e6) * CLOUD_RATES.llmInputPer1M
+      + (llmOutTokens / 1e6) * CLOUD_RATES.llmOutputPer1M;
+    const imageCost = images.size * CLOUD_RATES.imagePerStill;
+    const videoCost = videos.size * CLOUD_RATES.videoPerClip;
+    const totalSaved = ttsCost + llmCost + imageCost + videoCost;
+    lastEditionSavedUsd = totalSaved;
+
+    const targetLangs = Math.max(0, languages.length - 1);
+    el("metricVoiced").textContent = formatDurationCompact(totalAudioSeconds);
+    el("metricVoiced").title = `${voicedChars.toLocaleString()} characters voiced across ${languages.length} languages`;
+    el("metricTranslated").textContent = targetLangs > 0 ? `${formatCompactCount(translatedChars)} ch` : "0";
+    el("metricTranslated").title = `${translatedChars.toLocaleString()} characters translated into ${targetLangs} languages`;
     el("metricImages").textContent = images.size.toLocaleString();
+    if (el("metricVideos")) el("metricVideos").textContent = videos.size.toLocaleString();
+    if (el("metricVoicedCloud")) el("metricVoicedCloud").textContent = `vs ~${formatUsd(ttsCost)} cloud`;
+    if (el("metricTranslatedCloud")) el("metricTranslatedCloud").textContent = `vs ~${formatUsd(llmCost)} cloud`;
+    if (el("metricImagesCloud")) el("metricImagesCloud").textContent = `vs ~${formatUsd(imageCost)} cloud`;
+    if (el("metricVideosCloud")) el("metricVideosCloud").textContent = `vs ~${formatUsd(videoCost)} cloud`;
+    if (data.stats) channelStats = data.stats;
+    renderSavedBadge(languages.length, images.size, videos.size, ttsCost, llmCost, imageCost, videoCost);
+  }
+
+  function renderSavedBadge(langCount = 0, imageCount = 0, videoCount = 0, ttsCost = 0, llmCost = 0, imageCost = 0, videoCost = 0) {
+    const badge = el("metricSaved");
+    if (!badge) return;
+    if (channelStats && Number(channelStats.totalSavedUsd) > 0) {
+      const totalStr = formatUsd(channelStats.totalSavedUsd);
+      const dayStr = formatUsd(channelStats.last24hSavedUsd || 0);
+      badge.textContent = `~${totalStr} saved (${dayStr} / 24h)`;
+      badge.title = `Cumulative nominal cloud API cost avoided across ${channelStats.editions || 1} editions (~${dayStr} in last 24h; this edition ~${formatUsd(lastEditionSavedUsd)}). Benchmarks: ElevenLabs $0.20/1K chars, commercial I2V $0.25/clip, FLUX Pro $0.04/still, Frontier LLM $3/$15 per 1M tokens.`;
+      return;
+    }
+    badge.textContent = `$0 API · ~${formatUsd(lastEditionSavedUsd)} est. saved`;
+    if (langCount) {
+      badge.title = `This edition (${langCount} langs, ${imageCount} stills, ${videoCount} video clips): est. ~${formatUsd(ttsCost)} TTS (ElevenLabs $0.20/1K ch) + ~${formatUsd(llmCost)} LLM ($3/$15 per 1M tok) + ~${formatUsd(imageCost)} stills ($0.04/img) + ~${formatUsd(videoCost)} video ($0.25/clip).`;
+    }
   }
 
   function updateControls() {
@@ -602,7 +676,11 @@
     try {
       const status = await fetchChannel(true);
       pollFailures = 0;
-      setNext(status.next);
+      if (status.stats) {
+      channelStats = status.stats;
+      renderSavedBadge();
+    }
+    setNext(status.next);
       if (status.transition?.active) {
         applyTransition(status.transition);
         delay = Math.min(delay, Math.max(200, Math.round((status.transition.remaining || 0) * 1000) + 150));
