@@ -127,6 +127,11 @@ def main(argv: list[str] | None = None, worker_factory=None) -> int:
         help="Concurrent CPU Supertonic 3 speech workers across languages (default: 1)",
     )
     air_p.add_argument(
+        "--overlap-speech",
+        action="store_true",
+        help="Run CPU Supertonic 3 speech concurrently with GPU images/video (for dedicated-GPU hosts)",
+    )
+    air_p.add_argument(
         "--max-stories-per-edition",
         type=int,
         default=0,

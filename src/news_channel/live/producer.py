@@ -193,6 +193,7 @@ def produce_stories(
     prior_sources: dict[str, list[str]] | None = None,
     animate_beats_limit: int = 0,
     speech_workers: int = 1,
+    overlap_speech: bool = False,
 ) -> dict:
     """Produce one multilingual channel from complete stories.
 
@@ -294,22 +295,32 @@ def produce_stories(
     lap("text_seconds")
 
     narrated: dict[str, list[tuple[list[Path], list[float]]]] = {}
-    if media_worker is None and speech_workers > 1 and len(languages) > 1:
-        # Supertonic 3 runs on CPU (~120 MB); narrate multiple languages in parallel
-        # and close all speech workers before loading GPU image/video models.
-        def _narrate_language(lang: str) -> tuple[str, list[tuple[list[Path], list[float]]], float]:
-            t_lang = time.monotonic()
-            worker = QvacMediaWorker(worker_path=media_worker_path, timeout=timeout or 600.0)
-            try:
-                worker.start()
-                result = [
-                    narrate_beats(worker, documents[lang], assets_dir, timeout, lang)
-                    for documents in story_documents
-                ]
-            finally:
-                worker.close()
-            return lang, result, round(time.monotonic() - t_lang, 1)
 
+    def _narrate_language(lang: str) -> tuple[str, list[tuple[list[Path], list[float]]], float]:
+        t_lang = time.monotonic()
+        worker = QvacMediaWorker(worker_path=media_worker_path, timeout=timeout or 600.0)
+        try:
+            worker.start()
+            result = [
+                narrate_beats(worker, documents[lang], assets_dir, timeout, lang)
+                for documents in story_documents
+            ]
+        finally:
+            worker.close()
+        return lang, result, round(time.monotonic() - t_lang, 1)
+
+    run_parallel_speech = media_worker is None and (
+        (speech_workers > 1 or overlap_speech) and len(languages) > 1
+    )
+    speech_pool: ThreadPoolExecutor | None = None
+    speech_futures = []
+    speech_started = time.monotonic()
+    if run_parallel_speech and overlap_speech:
+        # On dedicated GPU hosts with separate CPU RAM, run CPU Supertonic 3
+        # concurrently while FLUX images + ABot-World video run on the GPU.
+        speech_pool = ThreadPoolExecutor(max_workers=min(max(1, speech_workers), len(languages)))
+        speech_futures = [speech_pool.submit(_narrate_language, lang) for lang in languages]
+    elif run_parallel_speech:
         with ThreadPoolExecutor(max_workers=min(speech_workers, len(languages))) as pool:
             for lang, result, elapsed in pool.map(_narrate_language, languages):
                 narrated[lang] = result
@@ -318,41 +329,52 @@ def produce_stories(
 
     media = media_worker or QvacMediaWorker(worker_path=media_worker_path, timeout=timeout or 600.0)
     try:
-        media.start()
-        if not narrated:
-            for language in languages:
-                narrated[language] = [
-                    narrate_beats(media, documents[language], assets_dir, timeout, language)
-                    for documents in story_documents
-                ]
-                lap(f"speech_{language}_seconds")
-            media.request({"op": "release", "family": "speech"}, timeout=timeout)
-        images = []
-        for story, documents in zip(active_stories, story_documents):
-            fallback = Path("assets/rooms") / f"{story.room or 'desk'}.jpg"
-            images.append(generate_images(media, documents["en"], assets_dir, fallback, timeout))
-        media.request({"op": "release", "family": "image"}, timeout=timeout)
-        lap("image_seconds")
-        videos: list[list[Path | None]] = [[None] * len(paths) for paths in images]
-        if animate_beats_limit != 0:
-            remaining: int | None = None if animate_beats_limit < 0 else animate_beats_limit
-            videos = []
-            for documents, story_images in zip(story_documents, images):
-                story_videos = animate_beats(
-                    media,
-                    documents["en"],
-                    story_images,
-                    assets_dir,
-                    budget=remaining,
-                    timeout=timeout,
-                )
-                if remaining is not None:
-                    remaining -= sum(1 for clip in story_videos if clip is not None)
-                videos.append(story_videos)
-            media.request({"op": "release", "family": "video"}, timeout=timeout)
-            lap("video_seconds")
+        try:
+            media.start()
+            if not narrated and not speech_futures:
+                for language in languages:
+                    narrated[language] = [
+                        narrate_beats(media, documents[language], assets_dir, timeout, language)
+                        for documents in story_documents
+                    ]
+                    lap(f"speech_{language}_seconds")
+                media.request({"op": "release", "family": "speech"}, timeout=timeout)
+            images = []
+            for story, documents in zip(active_stories, story_documents):
+                fallback = Path("assets/rooms") / f"{story.room or 'desk'}.jpg"
+                images.append(generate_images(media, documents["en"], assets_dir, fallback, timeout))
+            media.request({"op": "release", "family": "image"}, timeout=timeout)
+            lap("image_seconds")
+            videos: list[list[Path | None]] = [[None] * len(paths) for paths in images]
+            if animate_beats_limit != 0:
+                remaining: int | None = None if animate_beats_limit < 0 else animate_beats_limit
+                videos = []
+                for documents, story_images in zip(story_documents, images):
+                    story_videos = animate_beats(
+                        media,
+                        documents["en"],
+                        story_images,
+                        assets_dir,
+                        budget=remaining,
+                        timeout=timeout,
+                    )
+                    if remaining is not None:
+                        remaining -= sum(1 for clip in story_videos if clip is not None)
+                    videos.append(story_videos)
+                media.request({"op": "release", "family": "video"}, timeout=timeout)
+                lap("video_seconds")
+        finally:
+            media.close()
+        if speech_futures:
+            for future in speech_futures:
+                lang, result, elapsed = future.result()
+                narrated[lang] = result
+                timings[f"speech_{lang}_seconds"] = elapsed
+            timings["speech_wall_seconds"] = round(time.monotonic() - speech_started, 1)
+            lap("speech_overlap_tail_seconds")
     finally:
-        media.close()
+        if speech_pool is not None:
+            speech_pool.shutdown(wait=True)
     timings["images"] = sum(len(paths) for paths in images)
     timings["image_fallbacks"] = sum(
         1 for paths in images for path in paths if path.parent != assets_dir

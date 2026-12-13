@@ -186,12 +186,12 @@ def test_unbounded_verbatim_chunking_and_batched_full_localization():
             handle="@a16z",
             kind="also",
             title="Kaon launches",
-            text="A0. A1. A2.",
-            sentences=("A0.", "A1.", "A2."),
+            text="A0. A1. A2. A3. A4. A5. A6.",
+            sentences=("A0.", "A1.", "A2.", "A3.", "A4.", "A5.", "A6."),
         ),
     ]
 
-    # 3 chunks from entry 0 + 3 chunks from entry 1 = 6 chunks (no 2-beat cap!).
+    # 3 chunks from entry 0 + 7 chunks from entry 1 = 10 chunks (no 2-beat cap!).
     chunk_resp_0 = json.dumps(
         {
             "headline": "Kaon launches speech BCI",
@@ -211,29 +211,44 @@ def test_unbounded_verbatim_chunking_and_batched_full_localization():
                 {"sentence_start": 0, "sentence_end": 0, "visual_brief": "Hardware bench"},
                 {"sentence_start": 1, "sentence_end": 1, "visual_brief": "Cleanroom"},
                 {"sentence_start": 2, "sentence_end": 2, "visual_brief": "Team meeting"},
+                {"sentence_start": 3, "sentence_end": 3, "visual_brief": "Signal trace"},
+                {"sentence_start": 4, "sentence_end": 4, "visual_brief": "Clinic room"},
+                {"sentence_start": 5, "sentence_end": 5, "visual_brief": "Chip wafer"},
+                {"sentence_start": 6, "sentence_end": 6, "visual_brief": "Campus exterior"},
             ],
         }
     )
-    # 6 beats splits across 2 localize batches (4 + 2).
+    # 10 beats splits across 2 localize batches (8 + 2).
     loc_batch_0 = localize_json_response(
         headline="Kaon lanza BCI de habla",
         caption="BCI de habla",
-        texts=["ES0.", "ES1.", "ES2.", "EA0."],
+        texts=["ES0.", "ES1.", "ES2.", "EA0.", "EA1.", "EA2.", "EA3.", "EA4."],
     )
     loc_batch_1 = localize_json_response(
         headline="Kaon lanza BCI de habla",
         caption="BCI de habla",
-        texts=["EA1.", "EA2."],
+        texts=["EA5.", "EA6."],
     )
     worker = FakeWorker(
         {"chunk": [chunk_resp_0, chunk_resp_1], "localize": [loc_batch_0, loc_batch_1]}
     )
 
     english = chunk_source_entries(story, entries, worker)
-    assert len(english.beats) == 6
+    assert len(english.beats) == 10
     # Verbatim text came straight from entry.sentences, never rewritten.
-    assert [b.text for b in english.beats] == ["S0. S1.", "S2.", "S3.", "A0.", "A1.", "A2."]
-    assert [b.id for b in english.beats] == [f"bci-01-b{i}" for i in range(6)]
+    assert [b.text for b in english.beats] == [
+        "S0. S1.",
+        "S2.",
+        "S3.",
+        "A0.",
+        "A1.",
+        "A2.",
+        "A3.",
+        "A4.",
+        "A5.",
+        "A6.",
+    ]
+    assert [b.id for b in english.beats] == [f"bci-01-b{i}" for i in range(10)]
     assert english.beats[0].author == "Eddie Chang"
     assert english.beats[0].url == "https://x.com/EddieChangMD/status/100"
     assert english.beats[3].author == "a16z"
@@ -243,7 +258,18 @@ def test_unbounded_verbatim_chunking_and_batched_full_localization():
     spanish = localize_document(story, english, worker, "es")
     assert len([r for r in worker.requests if r["op"] == "localize"]) == 2
     assert [b.id for b in spanish.beats] == [b.id for b in english.beats]
-    assert [b.text for b in spanish.beats] == ["ES0.", "ES1.", "ES2.", "EA0.", "EA1.", "EA2."]
+    assert [b.text for b in spanish.beats] == [
+        "ES0.",
+        "ES1.",
+        "ES2.",
+        "EA0.",
+        "EA1.",
+        "EA2.",
+        "EA3.",
+        "EA4.",
+        "EA5.",
+        "EA6.",
+    ]
     assert spanish.beats[3].author == "a16z"
     assert spanish.beats[3].url == "https://x.com/a16z/status/200"
 

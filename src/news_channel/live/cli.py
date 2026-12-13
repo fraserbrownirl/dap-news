@@ -239,6 +239,7 @@ def run_air(args, config) -> int:
                 prior_sources=prior_sources,
                 animate_beats_limit=getattr(args, "animate_beats", 0),
                 speech_workers=max(1, getattr(args, "speech_workers", 1)),
+                overlap_speech=bool(getattr(args, "overlap_speech", False)),
             )
             for item in selected_items:
                 urls = [item.url, *item.also]

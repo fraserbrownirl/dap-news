@@ -17,7 +17,7 @@
 .screen{overflow:visible}
 .langbtn{display:inline-flex;align-items:center;gap:6px;height:44px;margin:0;padding:0 2px 0 8px;border:0;background:transparent;color:#e6eff4;font:600 13px/1 Arial,sans-serif;cursor:pointer}
 .langbtn .dapicon{position:static;width:14px;height:14px;color:#9cdcef}
-.langmenu{position:absolute;z-index:8;top:calc(100% - 6px);right:0;margin:0;padding:4px 0;min-width:148px;list-style:none;background:#101e31;color:#effbff;box-shadow:0 12px 28px #08101866;clip-path:polygon(8px 0,100% 0,100% calc(100% - 10px),calc(100% - 7px) 100%,0 100%,0 10px)}
+.langmenu{position:absolute;z-index:8;top:calc(100% - 6px);right:0;margin:0;padding:4px 0;min-width:148px;max-height:min(65vh,420px);overflow-y:auto;overscroll-behavior:contain;list-style:none;background:#101e31;color:#effbff;box-shadow:0 12px 28px #08101866;clip-path:polygon(8px 0,100% 0,100% calc(100% - 10px),calc(100% - 7px) 100%,0 100%,0 10px)}
 .langmenu[hidden]{display:none}
 .langmenu li{padding:9px 14px;font:600 14px/1.2 Arial,sans-serif;cursor:pointer}
 .langmenu li[aria-selected=true]{color:#9cdcef}
