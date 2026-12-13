@@ -627,3 +627,62 @@ test('publishing fresh news during an old replay hands off in 15s instead of wai
     Date.now = origNow;
   }
 });
+
+test('rolling 24-hour newsroom wheel rotates across aired editions and yields to fresh news', async () => {
+  const bucket = new FakeR2();
+  seedEdition(bucket, 'desk-a');
+  seedEdition(bucket, 'markets-b');
+  seedEdition(bucket, 'world-c');
+  const ctx = context();
+  const coordinator = new ChannelCoordinator(ctx, coordinatorEnv(bucket));
+
+  const origNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  Date.now = () => fakeNow;
+  try {
+    const edA = { ...descriptor('desk-a', '2026-12-13T05:00:00Z'), room: 'desk', pulse: 'top-20' };
+    edA.channels.en.duration = 60;
+    assert.equal((await coordinator.fetch(publishRequest(edA))).status, 200);
+
+    const edB = { ...descriptor('markets-b', '2026-12-13T05:10:00Z'), room: 'markets', pulse: 'investor' };
+    edB.channels.en.duration = 60;
+    assert.equal((await coordinator.fetch(publishRequest(edB))).status, 200);
+
+    // Promote markets-b at +60s; wheel automatically schedules desk-a (replay: true) next!
+    fakeNow += 60 * 1000;
+    await coordinator.alarm();
+    const afterB = await (await coordinator.fetch(new Request('https://coordinator/channel?view=status'))).json();
+    assert.equal(afterB.generation, 'markets-b');
+    assert.equal(afterB.replay, false);
+    assert.equal(afterB.next.generation, 'desk-a');
+    assert.equal(afterB.next.room, 'desk');
+    assert.equal(afterB.next.replay, true);
+
+    // When markets-b finishes at +120s, wheel rotates automatically to desk-a (replay: true)
+    // instead of looping markets-b forever!
+    fakeNow += 60 * 1000;
+    await coordinator.alarm();
+    const onWheel = await (await coordinator.fetch(new Request('https://coordinator/channel?view=status'))).json();
+    assert.equal(onWheel.generation, 'desk-a');
+    assert.equal(onWheel.replay, true);
+    assert.equal(onWheel.next.generation, 'markets-b');
+    assert.equal(onWheel.next.replay, true);
+
+    // Fresh world-c arrives while desk-a is on the wheel -> preempts wheelNext cleanly in 15s!
+    const edC = { ...descriptor('world-c', '2026-12-13T06:00:00Z'), room: 'world', pulse: 'world-news' };
+    edC.channels.en.duration = 60;
+    assert.equal((await coordinator.fetch(publishRequest(edC))).status, 200);
+    const preempted = await (await coordinator.fetch(new Request('https://coordinator/channel?view=status'))).json();
+    assert.equal(preempted.next.generation, 'world-c');
+    assert.equal(preempted.next.replay, false);
+    assert.ok(preempted.next.in <= 15.5);
+
+    fakeNow += 16 * 1000;
+    await coordinator.alarm();
+    const liveC = await (await coordinator.fetch(new Request('https://coordinator/channel?view=status'))).json();
+    assert.equal(liveC.generation, 'world-c');
+    assert.equal(liveC.replay, false);
+  } finally {
+    Date.now = origNow;
+  }
+});

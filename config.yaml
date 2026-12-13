@@ -28,12 +28,13 @@ ingest:
   seen_retention_days: 14
 
 # One stream. The desk throws to a room, the room briefs, the wheel moves on.
+# All 22 News Pulse topics are mapped across the six newsrooms.
 rooms:
   - id: desk
     name: Desk
     anchor: Alice
     role: desk
-    pulses: [top-20]
+    pulses: [top-20, innovation-newsletter, pr-comms]
     color: "0x142033"
     still: assets/rooms/desk.jpg
   - id: world
@@ -47,7 +48,7 @@ rooms:
     name: Technology
     anchor: Noah
     role: room
-    pulses: [ai-industry, ai-companies, ai-community, ai-organizations, robotics, creative-ai]
+    pulses: [ai-industry, ai-companies, ai-community, ai-organizations, ai-influencers, robotics, creative-ai, developer-designer, general-tech, spatial-computing]
     color: "0x12343A"
     still: assets/rooms/technology.jpg
   - id: markets
@@ -69,7 +70,7 @@ rooms:
     name: Planet
     anchor: Sofia
     role: room
-    pulses: [weather-climate, quantum-computing, brain-neuroscience]
+    pulses: [weather-climate, quantum-computing, brain-neuroscience, x-spacex-insiders]
     color: "0x14281C"
     still: assets/rooms/planet.jpg
 

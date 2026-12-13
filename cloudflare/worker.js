@@ -17,6 +17,42 @@ function json(data, status = 200) {
 }
 
 const ENCODER = new TextEncoder();
+const WHEEL_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_WHEEL_SIZE = 24;
+
+function updateWheel(wheel, edition, now) {
+  const list = Array.isArray(wheel) ? wheel : [];
+  const pruned = list.filter((entry) => (
+    entry
+    && entry.generation
+    && entry.generation !== edition.generation
+    && (!edition.pulse || entry.pulse !== edition.pulse)
+    && (!entry.publishedAt || now - entry.publishedAt <= WHEEL_TTL_MS)
+  ));
+  pruned.push({
+    generation: edition.generation,
+    pulse: edition.pulse || null,
+    room: edition.room || null,
+    editionAt: edition.editionAt || null,
+    publishedAt: now,
+  });
+  return pruned.slice(-MAX_WHEEL_SIZE);
+}
+
+function pickNextWheelEntry(wheel, current, now) {
+  const list = Array.isArray(wheel) ? wheel : [];
+  if (list.length < 2) return null;
+  const currentIdx = list.findIndex((entry) => entry?.generation === current.generation);
+  const rotated = currentIdx >= 0
+    ? [...list.slice(currentIdx + 1), ...list.slice(0, currentIdx)]
+    : [...list];
+  const others = rotated.filter((entry) => entry?.generation && entry.generation !== current.generation);
+  if (!others.length) return null;
+  const fresh = others.filter((entry) => !entry.publishedAt || now - entry.publishedAt <= WHEEL_TTL_MS);
+  const pool = fresh.length ? fresh : others;
+  const crossRoom = pool.find((entry) => entry.room && entry.room !== current.room);
+  return crossRoom || pool[0];
+}
 
 function timingSafeEqualString(a, b) {
   const left = ENCODER.encode(String(a));
@@ -303,7 +339,14 @@ export class ChannelCoordinator {
   async persistState() {
     const current = await this.ctx.storage.get('current');
     const pending = await this.ctx.storage.get('pending');
-    await this.writeJSON('recovery/state.json', { current: current || null, pending: pending || null });
+    const wheel = await this.ctx.storage.get('wheel');
+    const wheelNext = await this.ctx.storage.get('wheelNext');
+    await this.writeJSON('recovery/state.json', {
+      current: current || null,
+      pending: pending || null,
+      wheel: Array.isArray(wheel) ? wheel : [],
+      wheelNext: wheelNext || null,
+    });
   }
 
   async recoverState() {
@@ -311,6 +354,8 @@ export class ChannelCoordinator {
     if (recovered?.current) {
       await this.ctx.storage.put('current', recovered.current);
       if (recovered.pending) await this.ctx.storage.put('pending', recovered.pending);
+      if (Array.isArray(recovered.wheel)) await this.ctx.storage.put('wheel', recovered.wheel);
+      if (recovered.wheelNext) await this.ctx.storage.put('wheelNext', recovered.wheelNext);
       return recovered;
     }
     const emergency = await this.readJSON('recovery/emergency.json');
@@ -319,6 +364,43 @@ export class ChannelCoordinator {
       await this.ctx.storage.put('current', current);
       return { current, pending: null };
     }
+    return null;
+  }
+
+  async planWheelNext(current, wheel, now) {
+    let workingWheel = Array.isArray(wheel) ? [...wheel] : [];
+    while (workingWheel.length >= 2) {
+      const candidate = pickNextWheelEntry(workingWheel, current, now);
+      if (!candidate) break;
+      const descriptor = await this.readJSON(`descriptors/${candidate.generation}.json`);
+      if (!descriptor?.channels) {
+        workingWheel = workingWheel.filter((entry) => entry.generation !== candidate.generation);
+        await this.ctx.storage.put('wheel', workingWheel);
+        continue;
+      }
+      const duration = editionDuration(current.channels) * 1000;
+      const elapsed = Math.max(0, now - current.started);
+      const transitionStart = current.started + (Math.floor(elapsed / duration) + 1) * duration;
+      const manifest = await this.getStudioManifest();
+      const transition = this.resolveTransition(manifest, current.room, candidate.room);
+      const narrationStart = transition
+        ? transitionStart + Math.round(transition.duration * 1000)
+        : transitionStart;
+      const planned = {
+        generation: candidate.generation,
+        pulse: candidate.pulse,
+        room: candidate.room,
+        editionAt: candidate.editionAt,
+        transitionStart,
+        narrationStart,
+        available: narrationStart,
+        transition,
+        replay: true,
+      };
+      await this.ctx.storage.put('wheelNext', planned);
+      return planned;
+    }
+    await this.ctx.storage.delete('wheelNext');
     return null;
   }
 
@@ -449,13 +531,17 @@ export class ChannelCoordinator {
         );
       }
       const edition = editionFrom(body);
+      const now = Date.now();
       await this.ensureEmergency(edition);
       await this.writeJSON(`descriptors/${body.generation}.json`, body);
+      const existingWheel = await this.ctx.storage.get('wheel');
+      const wheel = updateWheel(existingWheel, edition, now);
+      await this.ctx.storage.put('wheel', wheel);
       if (!current) {
         await this.ctx.storage.put('current', edition);
+        await this.ctx.storage.delete('wheelNext');
       } else {
         const duration = editionDuration(current.channels) * 1000;
-        const now = Date.now();
         const elapsed = Math.max(0, now - current.started);
         const cycleEnd = current.started + (Math.floor(elapsed / duration) + 1) * duration;
         // Never interrupt a fresh live bulletin, but when the channel is only looping
@@ -472,6 +558,7 @@ export class ChannelCoordinator {
         edition.narrationStart = narrationStart;
         edition.available = narrationStart;
         edition.transition = transition;
+        await this.ctx.storage.delete('wheelNext');
         await this.ctx.storage.put('pending', edition);
         await this.scheduleHandoff(edition);
       }
@@ -484,24 +571,29 @@ export class ChannelCoordinator {
 
   // One alarm, at the moment the pending edition takes over, so the handoff
   // happens on time even with no viewers. Status reads never write storage.
-  async scheduleHandoff(pending) {
-    if (!pending || this.alarmAt === pending.available) return;
-    await this.ctx.storage.setAlarm(pending.available);
-    this.alarmAt = pending.available;
+  async scheduleHandoff(scheduled) {
+    if (!scheduled || this.alarmAt === scheduled.available) return;
+    await this.ctx.storage.setAlarm(scheduled.available);
+    this.alarmAt = scheduled.available;
   }
 
-  // Bring current/pending up to date: recover after eviction, promote a due
-  // pending edition, and roll the current edition into its next replay cycle.
+  // Bring current/pending/wheelNext up to date: recover after eviction, promote a
+  // due fresh edition or 24-hour wheel rerun, and roll current only if no wheel exists.
   async advance() {
     let current = await this.ctx.storage.get('current');
     let pending = await this.ctx.storage.get('pending');
+    let wheel = await this.ctx.storage.get('wheel');
+    let wheelNext = await this.ctx.storage.get('wheelNext');
     if (!current) {
       await this.recoverState();
       current = await this.ctx.storage.get('current');
       pending = await this.ctx.storage.get('pending');
+      wheel = await this.ctx.storage.get('wheel');
+      wheelNext = await this.ctx.storage.get('wheelNext');
     }
     const now = Date.now();
-    if (!current) return { now, current: null, pending: null };
+    if (!current) return { now, current: null, pending: null, wheelNext: null };
+    if (!Array.isArray(wheel)) wheel = [];
     let changed = false;
     if (pending && now >= pending.available) {
       current = { ...pending, started: now, replayCount: 0 };
@@ -512,10 +604,27 @@ export class ChannelCoordinator {
       pending = null;
       await this.ctx.storage.delete('pending');
       await this.ctx.storage.put('current', current);
+      wheelNext = await this.planWheelNext(current, wheel, now);
       changed = true;
+    } else if (!pending && wheelNext && now >= wheelNext.available) {
+      const descriptor = await this.readJSON(`descriptors/${wheelNext.generation}.json`);
+      if (descriptor?.channels) {
+        current = { ...editionFrom(descriptor), started: now, replayCount: 1 };
+        await this.ctx.storage.put('current', current);
+        wheelNext = await this.planWheelNext(current, wheel, now);
+        changed = true;
+      } else {
+        wheel = wheel.filter((entry) => entry.generation !== wheelNext.generation);
+        await this.ctx.storage.put('wheel', wheel);
+        wheelNext = await this.planWheelNext(current, wheel, now);
+        changed = true;
+      }
     } else {
+      const scheduled = pending || wheelNext;
       const inTransition = Boolean(
-        pending?.transition && now >= (pending.transitionStart ?? pending.available) && now < pending.available,
+        scheduled?.transition
+        && now >= (scheduled.transitionStart ?? scheduled.available)
+        && now < scheduled.available,
       );
       const duration = editionDuration(current.channels) * 1000;
       const elapsed = now - current.started;
@@ -524,22 +633,27 @@ export class ChannelCoordinator {
         current.started += cycles * duration;
         current.replayCount += cycles;
         await this.ctx.storage.put('current', current);
+        if (!pending && !wheelNext && wheel.length >= 2) {
+          wheelNext = await this.planWheelNext(current, wheel, now);
+        }
         changed = true;
       }
     }
     if (changed) await this.persistState();
-    await this.scheduleHandoff(pending);
-    return { now, current, pending: pending || null };
+    await this.scheduleHandoff(pending || wheelNext);
+    return { now, current, pending: pending || null, wheelNext: pending ? null : (wheelNext || null) };
   }
 
   async snapshot(statusOnly = false) {
-    const { now, current, pending } = await this.advance();
+    const { now, current, pending, wheelNext } = await this.advance();
     if (!current) {
       return { status: 'preparing', generation: 'none', position: 0, replay: false, default: 'en', languages: [], channels: statusOnly ? undefined : {} };
     }
-    const transitionStart = pending ? (pending.transitionStart ?? pending.available) : null;
-    const narrationStart = pending ? (pending.narrationStart ?? pending.available) : null;
-    const inTransition = Boolean(pending?.transition && now >= transitionStart && now < narrationStart);
+    const scheduled = pending || wheelNext;
+    const isWheelNext = Boolean(!pending && wheelNext);
+    const transitionStart = scheduled ? (scheduled.transitionStart ?? scheduled.available) : null;
+    const narrationStart = scheduled ? (scheduled.narrationStart ?? scheduled.available) : null;
+    const inTransition = Boolean(scheduled?.transition && now >= transitionStart && now < narrationStart);
     const maxPos = editionDuration(current.channels);
     const response = {
       status: 'live',
@@ -552,12 +666,13 @@ export class ChannelCoordinator {
       room: current.room,
       sourceNotes: current.sourceNotes,
       languages: Object.keys(current.channels),
-      // The edition scheduled to follow this one, if one is ready; `in` is seconds until narration starts.
-      next: pending
+      // The edition scheduled to follow this one (fresh pending or 24-hour wheel rerun).
+      next: scheduled
         ? {
-          generation: pending.generation,
-          room: pending.room,
-          pulse: pending.pulse,
+          generation: scheduled.generation,
+          room: scheduled.room,
+          pulse: scheduled.pulse,
+          replay: isWheelNext,
           in: Math.max(0, (narrationStart - now) / 1000),
           transitionStart,
           narrationStart,
@@ -567,16 +682,16 @@ export class ChannelCoordinator {
       transition: inTransition
         ? {
           active: true,
-          from: pending.transition.from,
-          to: pending.transition.to,
-          generation: pending.generation,
+          from: scheduled.transition.from,
+          to: scheduled.transition.to,
+          generation: scheduled.generation,
           started: transitionStart,
           narrationStart,
-          duration: pending.transition.duration,
+          duration: scheduled.transition.duration,
           position: Math.max(0, (now - transitionStart) / 1000),
           remaining: Math.max(0, (narrationStart - now) / 1000),
-          video: pending.transition.video || null,
-          still: pending.transition.still || null,
+          video: scheduled.transition.video || null,
+          still: scheduled.transition.still || null,
         }
         : null,
     };

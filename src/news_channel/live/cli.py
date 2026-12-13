@@ -290,6 +290,7 @@ def run_air(args, config) -> int:
         pending = status.get("next")
         if (
             pending
+            and not pending.get("replay")
             and status.get("generation") != edition.id
             and pending.get("generation") != edition.id
         ):

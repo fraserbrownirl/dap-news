@@ -136,7 +136,7 @@ flowchart LR
 | **Supervisor & scheduler** | Polls feed, deduplicates/supersedes per pulse, claims & airs round-robin, runs builds, publishes, prunes old local editions. | `src/news_channel/live/` (`air.py`, `queue.py`, `editions.py`, `producer.py`, `broadcast.py`, `publisher.py`) |
 | **QVAC workers** | Two Node subprocesses communicating over stdin/stdout JSON lines (one request ID + deadline per op). | `worker/qvac.mjs` (text), `worker/qvac-media.mjs` (speech + images) |
 | **Cloudflare Worker** | Serves static player assets, immutable R2 descriptors/media (with HTTP 206 byte ranges), and authenticated publish endpoints. | `cloudflare/worker.js`, `wrangler.toml` |
-| **Durable Object** | Single `ChannelCoordinator` holding `current` and `pending` editions plus one alarm per handoff. | `ChannelCoordinator` in `cloudflare/worker.js` |
+| **Durable Object** | Single `ChannelCoordinator` holding `current`, `pending`, and a rolling 24-hour `wheel` of finished editions (rotating across newsrooms with 3D transitions whenever no fresh edition is waiting, while fresh news preempts replays in 15 s). | `ChannelCoordinator` in `cloudflare/worker.js` |
 | **Browser player** | Single HTML file (~41 KB) + vanilla JS (`player.js`). Audio clock drives text scroll, beat image cuts, and language switching. | `cloudflare/assets/` (deployed), `src/news_channel/live/player/` (identical loopback copy) |
 
 ### Local AI: QVAC SDK & worker IPC
