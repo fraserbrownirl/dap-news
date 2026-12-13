@@ -5,17 +5,30 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Protocol
 
-from .sources import SourceEntry
+from .sources import SourceEntry, split_sentences
 from .types import BroadcastDocument, LocalizedBeat, Story, VisualBeat
 from .worker import WorkerError
 
-# Keep each Qwen chunk/localize call well within the 8192-token context window
-# while supporting arbitrarily long verbatim posts and linked pages.
+# Keep each Qwen adapt/chunk/localize call well within the 8192-token context
+# window while supporting deep multi-source stories and long linked pages.
 MAX_CHUNK_WINDOW_SENTENCES = 24
+MAX_ADAPT_SOURCE_CHARS = 12_000
+MAX_ADAPT_SINGLE_PAGE_CHARS = 8_000
 MAX_LOCALIZE_BATCH_BEATS = 4
 MAX_LOCALIZE_BATCH_CHARS = 1400
+_RAW_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class AdaptResult:
+    """Outcome of broadcast adaptation: either a broadcast document or a promo skip."""
+
+    document: BroadcastDocument | None
+    skipped: bool = False
+    skip_reason: str = ""
 
 # Two marker forms occur in the wild:
 #   - the runtime-separated form <|thinking|>...<|/thinking|>
@@ -73,6 +86,14 @@ def request_json(worker: Worker, payload: dict, timeout: float | None = None) ->
             if payload.get("op") == "write":
                 data = normalize_write_payload(data)
                 validate_write_payload(data)
+            elif payload.get("op") == "adapt":
+                valid_ids = {
+                    str(src.get("id"))
+                    for src in (payload.get("sources") or [])
+                    if isinstance(src, dict) and src.get("id")
+                }
+                allow_skip = payload.get("allow_skip", True) and not payload.get("continuation")
+                validate_adapt_payload(data, valid_ids, allow_skip=bool(allow_skip))
             elif payload.get("op") == "chunk":
                 sentences = (payload.get("source") or {}).get("sentences") or []
                 validate_chunk_payload(data, sentences)
@@ -137,6 +158,43 @@ def validate_write_payload(data: dict) -> None:
         if not isinstance(beat.get("visual_brief"), str):
             raise TypeError("beat visual_brief must be a string")
     validate_beat_coverage(sentences, beats)
+
+
+def validate_adapt_payload(
+    data: dict,
+    valid_entry_ids: set[str],
+    *,
+    allow_skip: bool = True,
+) -> None:
+    skip = data.get("skip")
+    if not isinstance(skip, bool):
+        raise TypeError("adapt skip must be a boolean")
+    if skip:
+        if not allow_skip:
+            raise ValueError("adapt may not skip this story; set skip=false and return beats")
+        reason = data.get("skip_reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("skipped story needs a non-empty skip_reason")
+        return
+    if not isinstance(data.get("headline"), str) or not data["headline"].strip():
+        raise ValueError("adapt headline missing or not a string")
+    if not isinstance(data.get("caption"), str) or not data["caption"].strip():
+        raise ValueError("adapt caption missing or not a string")
+    beats = data.get("beats")
+    if not isinstance(beats, list) or not beats:
+        raise ValueError("adapt beats must be a non-empty list when skip is false")
+    for beat in beats:
+        if not isinstance(beat, dict):
+            raise TypeError("each adapted beat must be an object")
+        src_id = beat.get("source_entry_id")
+        if not isinstance(src_id, str) or src_id not in valid_entry_ids:
+            raise ValueError(
+                f"beat source_entry_id {src_id!r} must be one of {sorted(valid_entry_ids)}"
+            )
+        if not isinstance(beat.get("text"), str) or not beat["text"].strip():
+            raise ValueError("each adapted beat needs a non-empty text string")
+        if not isinstance(beat.get("visual_brief"), str) or not beat["visual_brief"].strip():
+            raise ValueError("each adapted beat needs a non-empty visual_brief")
 
 
 def validate_chunk_payload(data: dict, sentences: list[str]) -> None:
@@ -283,6 +341,172 @@ def _localize_batches(beats: list[VisualBeat]) -> list[list[VisualBeat]]:
     if current:
         batches.append(current)
     return batches
+
+
+def _trim_source_text(text: str, limit: int) -> str:
+    cleaned = text.strip()
+    if limit <= 0 or len(cleaned) <= limit:
+        return cleaned
+    kept: list[str] = []
+    total = 0
+    for paragraph in cleaned.split("\n\n"):
+        paragraph = paragraph.strip()
+        if not paragraph:
+            continue
+        if total + len(paragraph) + 2 <= limit:
+            kept.append(paragraph)
+            total += len(paragraph) + 2
+            continue
+        rem = limit - total
+        partial: list[str] = []
+        used = 0
+        for sentence in split_sentences(paragraph):
+            if used and used + len(sentence) + 1 > rem:
+                break
+            if not used and len(sentence) > rem and kept:
+                break
+            partial.append(sentence)
+            used += len(sentence) + 1
+        if partial:
+            kept.append(" ".join(partial))
+        break
+    return "\n\n".join(kept) or cleaned[:limit].rstrip()
+
+
+def _adapt_batches(entries: list[SourceEntry]) -> list[list[tuple[str, SourceEntry, str]]]:
+    """Group resolved SourceEntries into context-safe batches for Qwen op='adapt'.
+
+    Keeps the primary post, main linked article body, and follow-up `also`
+    reactions together in one batch whenever possible so the anchor weaves a
+    single coherent BBC-style story arc without repetition.
+    """
+    multiple = len(entries) > 1
+    prepared: list[tuple[str, SourceEntry, str]] = []
+    for idx, entry in enumerate(entries):
+        raw = entry.text.strip() or " ".join(entry.sentences).strip()
+        if not raw:
+            continue
+        per_entry_cap = (
+            MAX_ADAPT_SINGLE_PAGE_CHARS
+            if (multiple and entry.kind == "page")
+            else MAX_ADAPT_SOURCE_CHARS
+        )
+        prepared.append((f"S{idx}", entry, _trim_source_text(raw, per_entry_cap)))
+
+    batches: list[list[tuple[str, SourceEntry, str]]] = []
+    current: list[tuple[str, SourceEntry, str]] = []
+    chars = 0
+    for item in prepared:
+        item_len = len(item[2])
+        if current and chars + item_len > MAX_ADAPT_SOURCE_CHARS:
+            batches.append(current)
+            current = []
+            chars = 0
+        current.append(item)
+        chars += item_len
+    if current:
+        batches.append(current)
+    return batches
+
+
+def adapt_source_entries(
+    story: Story,
+    entries: list[SourceEntry],
+    worker: Worker,
+    timeout: float | None = None,
+    *,
+    allow_skip: bool = True,
+) -> AdaptResult:
+    """Adapt resolved source entries into crisp, spoken BBC-style broadcast beats.
+
+    Returns ``AdaptResult(skipped=True, skip_reason=...)`` when Qwen identifies
+    an item as non-news promotional material (and ``allow_skip`` is True).
+    Every emitted beat is provenance-bound back to its exact SourceEntry.
+    """
+    if not entries:
+        raise ValueError(f"story {story.id!r} has no source entries to adapt")
+    batches = _adapt_batches(entries)
+    if not batches:
+        raise ValueError(f"story {story.id!r} has no source text to adapt")
+
+    headline = story.title
+    caption = story.title[:60]
+    beats: list[VisualBeat] = []
+    sentence_cursor = 0
+
+    for batch_index, batch in enumerate(batches):
+        continuation = batch_index > 0
+        entry_by_id = {wire_id: entry for wire_id, entry, _text in batch}
+        payload = {
+            "op": "adapt",
+            "allow_skip": bool(allow_skip and not continuation),
+            "continuation": continuation,
+            "story": {
+                "id": story.id,
+                "title": story.title,
+                "synopsis": story.synopsis,
+                "whyItMatters": story.why_it_matters,
+                "url": story.url,
+                "pulse": story.pulse,
+                "room": story.room,
+            },
+            "sources": [
+                {
+                    "id": wire_id,
+                    "kind": entry.kind,
+                    "author": entry.author or entry.handle,
+                    "handle": entry.handle,
+                    "title": entry.title,
+                    "url": entry.url,
+                    "text": text,
+                }
+                for wire_id, entry, text in batch
+            ],
+        }
+        data = request_json(worker, payload, timeout=timeout)
+        if not continuation and data.get("skip"):
+            return AdaptResult(
+                document=None,
+                skipped=True,
+                skip_reason=str(data.get("skip_reason") or "promotional").strip(),
+            )
+        if batch_index == 0:
+            headline = str(data["headline"]).strip()
+            caption = str(data["caption"]).strip()
+        for raw_beat in data["beats"]:
+            entry = entry_by_id[raw_beat["source_entry_id"]]
+            spoken = _RAW_URL_RE.sub("", str(raw_beat["text"])).strip()
+            spoken = re.sub(r"[ \t]+", " ", spoken)
+            if not spoken:
+                continue
+            sent_count = max(1, len(split_sentences(spoken)))
+            beats.append(
+                VisualBeat(
+                    id=beat_id(story.id, len(beats)),
+                    sentence_start=sentence_cursor,
+                    sentence_end=sentence_cursor + sent_count - 1,
+                    text=spoken,
+                    visual_brief=str(raw_beat["visual_brief"]).strip(),
+                    author=entry.author or entry.handle,
+                    url=entry.url,
+                    source_kind=entry.kind,
+                )
+            )
+            sentence_cursor += sent_count
+
+    if not beats:
+        raise ValueError(f"story {story.id!r} produced no adapted broadcast beats")
+    return AdaptResult(
+        document=BroadcastDocument(
+            story_id=story.id,
+            url=story.url,
+            headline=headline,
+            caption=caption,
+            language="en",
+            beats=beats,
+        ),
+        skipped=False,
+    )
 
 
 def chunk_source_entries(

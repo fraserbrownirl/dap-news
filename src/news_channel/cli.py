@@ -59,16 +59,22 @@ def main(argv: list[str] | None = None, worker_factory=None) -> int:
     preview_p.add_argument("--worker", default=None)
     preview_p.add_argument("--media-worker", default=None)
     preview_p.add_argument(
+        "--broadcast-mode",
+        choices=("adapt", "verbatim", "summary"),
+        default=None,
+        help="Script mode: 'adapt' (BBC Live spoken broadcast, default), 'verbatim', or 'summary'",
+    )
+    preview_p.add_argument(
         "--verbatim",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Read full source posts/pages verbatim instead of rewriting",
+        default=None,
+        help="Legacy flag: --verbatim forces verbatim chunking; --no-verbatim forces summary",
     )
     preview_p.add_argument(
         "--fetch-sources",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Fetch full X posts and linked pages in verbatim mode",
+        help="Fetch full X posts and linked pages in adapt/verbatim modes",
     )
     preview_p.add_argument(
         "--animate-beats",
@@ -91,16 +97,22 @@ def main(argv: list[str] | None = None, worker_factory=None) -> int:
     air_p.add_argument("--publish-url", default=None)
     air_p.add_argument("--publish-token-file", default=None)
     air_p.add_argument(
+        "--broadcast-mode",
+        choices=("adapt", "verbatim", "summary"),
+        default=None,
+        help="Script mode: 'adapt' (BBC Live spoken broadcast, default), 'verbatim', or 'summary'",
+    )
+    air_p.add_argument(
         "--verbatim",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Read full source posts/pages verbatim instead of rewriting",
+        default=None,
+        help="Legacy flag: --verbatim forces verbatim chunking; --no-verbatim forces summary",
     )
     air_p.add_argument(
         "--fetch-sources",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Fetch full X posts and linked pages in verbatim mode",
+        help="Fetch full X posts and linked pages in adapt/verbatim modes",
     )
     air_p.add_argument(
         "--animate-beats",

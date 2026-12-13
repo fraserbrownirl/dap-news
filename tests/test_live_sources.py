@@ -8,7 +8,12 @@ from pathlib import Path
 
 import httpx
 
-from news_channel.live.pipeline import chunk_source_entries, localize_document
+from news_channel.live.cli import resolve_broadcast_mode
+from news_channel.live.pipeline import (
+    adapt_source_entries,
+    chunk_source_entries,
+    localize_document,
+)
 from news_channel.live.producer import produce_stories
 from news_channel.live.queue import EditionQueue
 from news_channel.live.sources import (
@@ -358,3 +363,252 @@ def test_produce_stories_verbatim_persists_per_chunk_provenance_and_resumes(tmp_
     )
     assert resolve_calls == ["bci-01"]
     assert idle_worker.requests == []
+
+
+def test_extract_html_article_strips_faqs_testimonials_and_sidebar_chrome():
+    page = """
+    <html><head><title>Enzyme discovery</title></head>
+    <body>
+      <main>
+        <p>Researchers at the Broad Institute identified two enzymes that regulate immune receptors on cell surfaces.</p>
+        <p>Their proteomics screen showed RNF19A and RNF19B recycle key immune signaling proteins across human cells.</p>
+        <p>Collaborators at Calico Life Sciences verified the mechanism in follow-up cellular experiments.</p>
+        <section class="faq-section">
+          <img src="x.png">
+          <p>Is it online or in person? Fully online and open to participants across India.</p>
+        </section>
+        <div id="student-testimonials">
+          <p>I have achieved incredible results and I am so happy with everything I learned here.</p>
+        </div>
+        <div class="related-posts">
+          <p>· Docker Do You Trust Your Agents? Five Quick Ways to Contain Them</p>
+        </div>
+      </main>
+    </body></html>
+    """
+    title, body = extract_html_article(page)
+    assert title == "Enzyme discovery"
+    assert "Broad Institute" in body
+    assert "Calico Life Sciences" in body
+    assert "Is it online or in person" not in body
+    assert "incredible results" not in body
+    assert "Docker Do You Trust Your Agents" not in body
+
+
+def test_adapt_source_entries_binds_provenance_and_skips_promos():
+    news_story = Story(
+        id="bio-01",
+        title="Broad Institute enzyme finding",
+        synopsis="Two enzymes control immune receptors.",
+        url="https://x.com/broadinstitute/status/500",
+        room="technology",
+    )
+    entries = [
+        SourceEntry(
+            entry_id="e0",
+            story_id="bio-01",
+            url="https://x.com/broadinstitute/status/500",
+            author="Broad Institute",
+            handle="@broadinstitute",
+            kind="post",
+            title="",
+            text="We just published our RNF19A study on immune receptors.",
+            sentences=("We just published our RNF19A study on immune receptors.",),
+        ),
+        SourceEntry(
+            entry_id="e1",
+            story_id="bio-01",
+            url="https://medicalxpress.com/news/rnf19a",
+            author="medicalxpress.com",
+            handle="medicalxpress.com",
+            kind="page",
+            title="Immune receptor recycling",
+            text="Scientists found RNF19A and RNF19B regulate key immune-related receptors.",
+            sentences=(
+                "Scientists found RNF19A and RNF19B regulate key immune-related receptors.",
+            ),
+        ),
+    ]
+    adapted_json = json.dumps(
+        {
+            "skip": False,
+            "skip_reason": "",
+            "headline": "Broad Institute uncovers immune receptor switch",
+            "caption": "Cell biology breakthrough",
+            "beats": [
+                {
+                    "source_entry_id": "S0",
+                    "text": "Researchers at the Broad Institute have published a new study on immune receptors. The work spotlights an enzyme called RNF19A.",
+                    "visual_brief": "Modern molecular biology laboratory with glass slides under soft cool lighting",
+                },
+                {
+                    "source_entry_id": "S1",
+                    "text": "According to the Medical Xpress report, both RNF19A and RNF19B help recycle immune signaling receptors on the cell surface.",
+                    "visual_brief": "Macro artistic visualization of glowing cellular membranes in deep blue light",
+                },
+            ],
+        }
+    )
+    worker = FakeWorker({"adapt": [adapted_json]})
+    result = adapt_source_entries(news_story, entries, worker)
+    assert not result.skipped
+    assert result.document is not None
+    assert len(result.document.beats) == 2
+    assert result.document.beats[0].author == "Broad Institute"
+    assert result.document.beats[0].url == "https://x.com/broadinstitute/status/500"
+    assert result.document.beats[0].source_kind == "post"
+    assert result.document.beats[1].author == "medicalxpress.com"
+    assert result.document.beats[1].url == "https://medicalxpress.com/news/rnf19a"
+    assert result.document.beats[1].source_kind == "page"
+
+
+def test_produce_stories_adapt_skips_promos_records_provenance_and_has_safety_floor(tmp_path):
+    promo = Story(
+        id="promo-01",
+        title="Join our paid spatial design course",
+        synopsis="Register now for our weekend workshop.",
+        url="https://x.com/course/status/1",
+        room="technology",
+    )
+    real = Story(
+        id="news-01",
+        title="Researchers decode immune switch",
+        synopsis="Broad Institute publishes new findings.",
+        url="https://x.com/broadinstitute/status/2",
+        room="technology",
+    )
+
+    class StubMedia:
+        def start(self):
+            pass
+
+        def close(self):
+            pass
+
+        def request(self, payload, timeout=None):
+            op = payload["op"]
+            if op == "speak":
+                path = Path(payload["output"])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with wave.open(str(path), "wb") as out:
+                    out.setnchannels(1)
+                    out.setsampwidth(2)
+                    out.setframerate(24000)
+                    out.writeframes(b"\0\0" * 24000)
+                return {"ok": True, "result": {"path": str(path), "durationSeconds": 1.0}}
+            if op == "plate":
+                path = Path(payload["output"])
+                path.write_bytes(b"png")
+                return {"ok": True, "result": {"path": str(path)}}
+            return {"ok": True, "result": {"released": payload.get("family")}}
+
+    def resolver(story):
+        return [
+            SourceEntry(
+                entry_id=f"{story.id}-s0",
+                story_id=story.id,
+                url=story.url,
+                author="Author",
+                handle="@author",
+                kind="post",
+                title=story.title,
+                text=story.synopsis,
+                sentences=(story.synopsis,),
+            )
+        ]
+
+    # Seed source-notes.json to verify skipped promo provenance gets recorded cleanly.
+    (tmp_path / "source-notes.json").write_text(
+        json.dumps({"pulse": "ai-organizations"}) + "\n", encoding="utf-8"
+    )
+    # Seed a stale verbatim checkpoint for news-01 (no mode="adapt") to confirm it rebuilds.
+    (tmp_path / "news-01-text.json").write_text(
+        json.dumps({"languages": {"en": {"story_id": "news-01"}}}) + "\n",
+        encoding="utf-8",
+    )
+
+    skip_resp = json.dumps(
+        {
+            "skip": True,
+            "skip_reason": "paid course advertisement",
+            "headline": "",
+            "caption": "",
+            "beats": [],
+        }
+    )
+    keep_resp = json.dumps(
+        {
+            "skip": False,
+            "skip_reason": "",
+            "headline": "Immune receptor switch decoded",
+            "caption": "Broad Institute study",
+            "beats": [
+                {
+                    "source_entry_id": "S0",
+                    "text": "Scientists at the Broad Institute have identified how two enzymes regulate immune receptors.",
+                    "visual_brief": "Research lab bench with glowing microscopy monitors in the background",
+                }
+            ],
+        }
+    )
+    loc_resp = localize_json_response(
+        texts=["Científicos del Broad Institute han identificado cómo dos enzimas regulan receptores inmunes."]
+    )
+    worker = FakeWorker({"adapt": [skip_resp, keep_resp], "localize": [loc_resp]})
+
+    bundle = produce_stories(
+        [promo, real],
+        tmp_path,
+        ["en", "es"],
+        text_worker=worker,
+        media_worker=StubMedia(),
+        broadcast_mode="adapt",
+        source_resolver=resolver,
+    )
+    assert len(bundle["channels"]["en"]["beats"]) == 1
+    assert bundle["channels"]["en"]["beats"][0]["id"] == "news-01-b0"
+    assert [s["story_id"] for s in bundle["channels"]["en"]["stories"]] == ["news-01"]
+    notes = json.loads((tmp_path / "source-notes.json").read_text(encoding="utf-8"))
+    assert notes["skippedStories"] == [
+        {
+            "id": "promo-01",
+            "title": promo.title,
+            "url": promo.url,
+            "reason": "paid course advertisement",
+        }
+    ]
+
+    # Safety floor: if EVERY story is flagged skip, the top story is kept with allow_skip=False.
+    floor_dir = tmp_path / "floor"
+    floor_worker = FakeWorker(
+        {
+            "adapt": [skip_resp, keep_resp],
+            "localize": [loc_resp],
+        }
+    )
+    floor_bundle = produce_stories(
+        [promo],
+        floor_dir,
+        ["en", "es"],
+        text_worker=floor_worker,
+        media_worker=StubMedia(),
+        broadcast_mode="adapt",
+        source_resolver=resolver,
+    )
+    assert len(floor_bundle["channels"]["en"]["beats"]) == 1
+    assert floor_worker.requests[0]["allow_skip"] is True
+    assert floor_worker.requests[1]["allow_skip"] is False
+
+
+def test_resolve_broadcast_mode_defaults_to_adapt_and_respects_legacy_flags():
+    class Args:
+        def __init__(self, broadcast_mode=None, verbatim=None):
+            self.broadcast_mode = broadcast_mode
+            self.verbatim = verbatim
+
+    assert resolve_broadcast_mode(Args()) == "adapt"
+    assert resolve_broadcast_mode(Args(verbatim=True)) == "verbatim"
+    assert resolve_broadcast_mode(Args(verbatim=False)) == "summary"
+    assert resolve_broadcast_mode(Args(broadcast_mode="adapt", verbatim=False)) == "adapt"
+    assert resolve_broadcast_mode(Args(broadcast_mode="verbatim")) == "verbatim"
+    assert resolve_broadcast_mode(Args(broadcast_mode="summary")) == "summary"

@@ -18,7 +18,7 @@ from .broadcast import (
 )
 from .cli import write_english
 from .media_worker import QvacMediaWorker
-from .pipeline import chunk_source_entries, localize_document
+from .pipeline import adapt_source_entries, chunk_source_entries, localize_document
 from .sources import SourceEntry, resolve_story_sources
 from .types import BroadcastDocument, Story, document_from_dict
 from .worker import QvacWorker
@@ -32,15 +32,31 @@ def _write_json(path: Path, data: dict) -> None:
     partial.replace(path)
 
 
-def _load_text(path: Path, languages: list[str]) -> dict[str, BroadcastDocument]:
-    """Documents checkpointed by an earlier, interrupted run of this edition."""
+def _load_text(
+    path: Path,
+    languages: list[str],
+    *,
+    expected_mode: str | None = None,
+) -> tuple[dict[str, BroadcastDocument], str | None]:
+    """Documents (or a recorded promo skip) checkpointed by an earlier run."""
     if not path.is_file():
-        return {}
+        return {}, None
     try:
-        saved = json.loads(path.read_text(encoding="utf-8"))["languages"]
-        return {lang: document_from_dict(saved[lang]) for lang in languages if lang in saved}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        saved_mode = raw.get("mode")
+        if expected_mode == "adapt" and saved_mode != "adapt":
+            return {}, None
+        if expected_mode is not None and saved_mode is not None and saved_mode != expected_mode:
+            return {}, None
+        if raw.get("skipped") is True:
+            return {}, str(raw.get("skip_reason") or "promotional")
+        saved = raw["languages"]
+        return (
+            {lang: document_from_dict(saved[lang]) for lang in languages if lang in saved},
+            None,
+        )
     except (OSError, ValueError, KeyError, TypeError):
-        return {}
+        return {}, None
 
 
 def _load_sources(path: Path) -> list[SourceEntry]:
@@ -86,24 +102,35 @@ def _write_text(
     assets_dir: Path,
     timeout,
     *,
-    verbatim: bool = False,
+    mode: str = "summary",
+    allow_skip: bool = True,
+    force_rebuild: bool = False,
     source_resolver=None,
     fetch_remote: bool = True,
     follow_links: bool = True,
     prior_urls: list[str] | tuple[str, ...] = (),
-) -> dict[str, BroadcastDocument]:
+) -> tuple[dict[str, BroadcastDocument] | None, str | None]:
     """Produce English + localized documents for one story, checkpointed on disk.
 
-    In verbatim mode (source-first), resolves the story's primary post, linked
-    pages, and `also` posts in order, then asks Qwen only to group the verbatim
-    sentences into visual chunks + wordless visual briefs and translate the full
-    text. Media files are named after the text they speak or draw, so reusing
-    the checkpoint keeps every cached narration and image valid.
+    Modes:
+    - ``adapt``: resolve primary post, linked page, and `also` posts, then adapt
+      them into crisp BBC-style spoken broadcast beats via ``op="adapt"`` (may
+      return ``(None, reason)`` for non-news promotional items when ``allow_skip``
+      is True).
+    - ``verbatim``: resolve sources and group exact source sentences into visual
+      chunks via ``op="chunk"``.
+    - ``summary``: legacy 1-2 beat synopsis rewrite via ``op="write"``.
     """
     path = assets_dir / f"{story.id}-text.json"
-    documents = _load_text(path, languages)
+    if force_rebuild:
+        documents, skipped_reason = {}, None
+    else:
+        documents, skipped_reason = _load_text(path, languages, expected_mode=mode)
+    if skipped_reason is not None and allow_skip:
+        return None, skipped_reason
+
     if "en" not in documents:
-        if verbatim:
+        if mode in ("adapt", "verbatim"):
             entries = _resolve_and_checkpoint_sources(
                 story,
                 assets_dir,
@@ -112,7 +139,24 @@ def _write_text(
                 follow_links=follow_links,
                 prior_urls=prior_urls,
             )
-            documents = {"en": chunk_source_entries(story, entries, text_worker, timeout)}
+            if mode == "adapt":
+                result = adapt_source_entries(
+                    story,
+                    entries,
+                    text_worker,
+                    timeout,
+                    allow_skip=allow_skip,
+                )
+                if result.skipped or result.document is None:
+                    reason = result.skip_reason or "promotional"
+                    _write_json(
+                        path,
+                        {"mode": mode, "skipped": True, "skip_reason": reason},
+                    )
+                    return None, reason
+                documents = {"en": result.document}
+            else:
+                documents = {"en": chunk_source_entries(story, entries, text_worker, timeout)}
         else:
             documents = {"en": write_english(story, text_worker, timeout)}
     for language in languages[1:]:
@@ -120,8 +164,15 @@ def _write_text(
             documents[language] = localize_document(
                 story, documents["en"], text_worker, language, timeout
             )
-    _write_json(path, {"languages": {lang: doc.to_dict() for lang, doc in documents.items()}})
-    return documents
+    _write_json(
+        path,
+        {
+            "mode": mode,
+            "skipped": False,
+            "languages": {lang: doc.to_dict() for lang, doc in documents.items()},
+        },
+    )
+    return documents, None
 
 
 def produce_stories(
@@ -135,6 +186,7 @@ def produce_stories(
     text_worker=None,
     media_worker=None,
     verbatim: bool = False,
+    broadcast_mode: str | None = None,
     source_resolver=None,
     fetch_remote: bool = True,
     follow_links: bool = True,
@@ -145,14 +197,22 @@ def produce_stories(
     """Produce one multilingual channel from complete stories.
 
     Text runs first with only the language model loaded. Narration then runs
-    one language at a time across every story, and images follow, so each
-    model loads once per edition and only one model family is resident.
+    one language at a time (or in parallel across CPU workers) across every
+    story, and images/video follow, so each model loads once per edition and
+    only one model family is resident.
     """
     if languages[0] != "en":
         raise ValueError("English must be the first language")
+    mode = broadcast_mode if broadcast_mode is not None else ("verbatim" if verbatim else "summary")
+    if mode not in ("adapt", "verbatim", "summary"):
+        raise ValueError(f"unsupported broadcast_mode: {mode!r}")
     assets_dir = Path(assets_dir)
     assets_dir.mkdir(parents=True, exist_ok=True)
-    timings: dict[str, float | int] = {"stories": len(stories)}
+    timings: dict[str, float | int | str] = {
+        "broadcast_mode": mode,
+        "stories_input": len(stories),
+        "stories": len(stories),
+    }
     started = clock = time.monotonic()
 
     def lap(name: str) -> None:
@@ -161,26 +221,76 @@ def produce_stories(
         timings[name] = round(now - clock, 1)
         clock = now
 
+    active_stories: list[Story] = []
+    story_documents: list[dict[str, BroadcastDocument]] = []
+    skipped_stories: list[dict[str, str]] = []
     text_worker = text_worker or QvacWorker(worker_path=worker_path, timeout=timeout or 600.0)
     try:
         text_worker.start()
-        story_documents = [
-            _write_text(
+        for story in stories:
+            documents, skip_reason = _write_text(
                 story,
                 languages,
                 text_worker,
                 assets_dir,
                 timeout,
-                verbatim=verbatim,
+                mode=mode,
+                allow_skip=(mode == "adapt"),
                 source_resolver=source_resolver,
                 fetch_remote=fetch_remote,
                 follow_links=follow_links,
                 prior_urls=(prior_sources or {}).get(story.id, ()),
             )
-            for story in stories
-        ]
+            if documents is None:
+                log.info(
+                    "Skipping non-news story %s (%s): %s",
+                    story.id,
+                    story.title,
+                    skip_reason,
+                )
+                skipped_stories.append(
+                    {
+                        "id": story.id,
+                        "title": story.title,
+                        "url": story.url,
+                        "reason": skip_reason or "promotional",
+                    }
+                )
+                continue
+            active_stories.append(story)
+            story_documents.append(documents)
+
+        # Safety floor: never let promo filtering turn an edition completely empty.
+        if not active_stories and stories:
+            fallback_story = stories[0]
+            log.warning(
+                "All %d stories were skipped as promotional; keeping top story %s as safety floor",
+                len(stories),
+                fallback_story.id,
+            )
+            documents, _reason = _write_text(
+                fallback_story,
+                languages,
+                text_worker,
+                assets_dir,
+                timeout,
+                mode=mode,
+                allow_skip=False,
+                force_rebuild=True,
+                source_resolver=source_resolver,
+                fetch_remote=fetch_remote,
+                follow_links=follow_links,
+                prior_urls=(prior_sources or {}).get(fallback_story.id, ()),
+            )
+            if documents is None:
+                raise ValueError(f"fallback story {fallback_story.id!r} produced no documents")
+            active_stories.append(fallback_story)
+            story_documents.append(documents)
+            skipped_stories = [s for s in skipped_stories if s["id"] != fallback_story.id]
     finally:
         text_worker.close()
+    timings["stories"] = len(active_stories)
+    timings["stories_skipped"] = len(skipped_stories)
     lap("text_seconds")
 
     narrated: dict[str, list[tuple[list[Path], list[float]]]] = {}
@@ -218,7 +328,7 @@ def produce_stories(
                 lap(f"speech_{language}_seconds")
             media.request({"op": "release", "family": "speech"}, timeout=timeout)
         images = []
-        for story, documents in zip(stories, story_documents):
+        for story, documents in zip(active_stories, story_documents):
             fallback = Path("assets/rooms") / f"{story.room or 'desk'}.jpg"
             images.append(generate_images(media, documents["en"], assets_dir, fallback, timeout))
         media.request({"op": "release", "family": "image"}, timeout=timeout)
@@ -287,7 +397,7 @@ def produce_stories(
                 video_paths=story_videos,
             )
             for story, documents, (_paths, durations), story_images, story_videos in zip(
-                stories, story_documents, narrated[language], images, videos
+                active_stories, story_documents, narrated[language], images, videos
             )
         ]
         channel_bundles[language] = combine_story_bundles(story_bundles, audio_path)
@@ -298,6 +408,18 @@ def produce_stories(
     for channel in channel_bundles.values():
         bundle["media"].update(channel["media"])
     bundle["artifact_path"] = str(assets_dir)
+    if skipped_stories:
+        bundle["skipped_stories"] = skipped_stories
+        _write_json(assets_dir / "skipped-stories.json", {"skipped": skipped_stories})
+        source_notes_path = assets_dir / "source-notes.json"
+        if source_notes_path.is_file():
+            try:
+                notes = json.loads(source_notes_path.read_text(encoding="utf-8"))
+                if isinstance(notes, dict):
+                    notes["skippedStories"] = skipped_stories
+                    _write_json(source_notes_path, notes)
+            except (OSError, ValueError):
+                pass
     _write_json(assets_dir / "timeline.json", bundle["timeline"])
     _write_json(assets_dir / "channel.json", {"default": "en", "channels": bundle["channels"]})
     lap("assemble_seconds")

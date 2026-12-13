@@ -153,7 +153,7 @@ await unloadModel({ modelId: id });
 
 | Stage | Model | SDK constant | Role |
 |---|---|---|---|
-| Chunking & localization | **Qwen3.5 9B** (Q4_K_M) | `QWEN3_5_9B_MULTIMODAL_Q4_K_M` | Groups verbatim source sentences (post, linked page, and `also` posts in order) into unbounded visual chunks with wordless briefs (`op: "chunk"`, or legacy `--no-verbatim` rewrite), then translates the full text to `es`/`fr` without summarizing. |
+| Broadcast adaptation & localization | **Qwen3.5 9B** (Q4_K_M) | `QWEN3_5_9B_MULTIMODAL_Q4_K_M` | Adapts resolved primary posts, cleaned linked articles, and `also` reactions into full-depth BBC-style spoken broadcast beats with wordless visual briefs (`op: "adapt"`, skipping non-news promotional pages; `--broadcast-mode verbatim|summary` also available), then translates every beat without summarizing. |
 | Speech | **Supertonic 3** (Q8_0) | `TTS_MULTILINGUAL_SUPERTONIC3_Q8_0` | Synthesizes 24 kHz mono WAV per beat across Supertonic 3's 31 languages (`voice: F1`, 5 inference steps), parallelizable across languages with `--speech-workers N`. |
 | Beat illustrations | **FLUX.2 Klein 4B** (Q4_0 + VAE) | `FLUX_2_KLEIN_4B_Q4_0`, `FLUX_2_KLEIN_4B_VAE` | Generates 768×768 editorial illustrations in 4 distilled steps (`guidance: 3.5`, `cfgScale: 1`), encoded to WebP (`quality 82`). |
 | Image text encoder | **Qwen3 4B** (Q4_K_M) | `QWEN3_4B_Q4_K_M` | Conditions FLUX.2 prompts inside `sdcpp-generation`. |
@@ -469,7 +469,7 @@ Player behavior contract:
 ## Current boundaries
 
 - Narration is one range-capable AAC (`.m4a`) file per language per edition; beat illustrations are WebP (falling back to WAV/PNG if FFmpeg is missing or fails). Audio-only HLS, moving playlists, `hls.js`, and HLS sequence counters are unbuilt PRD targets.
-- Verbatim source-first reading (`--verbatim`, `--fetch-sources` on by default) reads full source posts, linked pages, `also` posts, and appended updates sentence-by-sentence with per-chunk `author`/`url` provenance; pass `--no-verbatim` for the legacy 1–2 beat summary mode.
+- Broadcast adaptation (`--broadcast-mode adapt`, default; `--fetch-sources` on by default) strips web page chrome/FAQs/testimonials, skips pure non-news promotional items (recording them in `source-notes.json`), and adapts every real story's resolved posts, linked articles, and `also` reactions into full-depth BBC-style spoken broadcast beats with per-beat `author`/`url` provenance; pass `--broadcast-mode verbatim` for raw sentence-by-sentence reading or `--broadcast-mode summary` for legacy 1–2 beat summaries.
 - Optional beat animation (`--animate-beats N`, or `-1` for every beat, with `QVAC_VIDEO_ENGINE=world|wan`), parallel CPU speech (`--speech-workers N`), visit story cap (`--max-stories-per-edition N`), one-off studio transition packs (`news-channel studio --rooms desk,technology|all`, live under `keep/studio/studio-v1/`), and the private off-channel live interview studio (`interview/server.mjs`, `interview/client.html`, `interview/benchmark.mjs`) are implemented; the player includes native labels for all 31 Supertonic 3 + 5 Chatterbox languages plus RTL support (`ar`, `he`).
 - English, Spanish, and French are enabled. Any African language requires both a configured TranslatePsy pair and a working QVAC speech profile before appearing in the picker.
 - Full-screen was deliberately removed in the accepted UI handoff.

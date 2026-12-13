@@ -5,6 +5,7 @@
  * stdout. Logs go to stderr. Every response echoes the request id.
  *
  * Ops:
+ *   {"id":"r1","op":"adapt","story":{...},"sources":[{"id":"S0",...}]}
  *   {"id":"r1","op":"chunk","source":{"author":...,"title":...,"url":...,"sentences":[...]}}
  *   {"id":"r1","op":"write","story":{...}}
  *   {"id":"r1","op":"localize","headline":...,"caption":...,"beats":[...],"language":"es"}
@@ -29,6 +30,34 @@ import {
 
 const MODEL_ID = QWEN3_5_9B_MULTIMODAL_Q4_K_M;
 const log = (msg) => process.stderr.write(`[qvac-worker] ${msg}\n`);
+
+const ADAPT_SCHEMA = {
+  name: 'broadcast_adaptation',
+  schema: {
+    type: 'object',
+    properties: {
+      skip: { type: 'boolean' },
+      skip_reason: { type: 'string' },
+      headline: { type: 'string' },
+      caption: { type: 'string' },
+      beats: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            source_entry_id: { type: 'string', minLength: 1 },
+            text: { type: 'string', minLength: 1 },
+            visual_brief: { type: 'string', minLength: 1 },
+          },
+          required: ['source_entry_id', 'text', 'visual_brief'],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['skip', 'skip_reason', 'headline', 'caption', 'beats'],
+    additionalProperties: false,
+  },
+};
 
 const CHUNK_SCHEMA = {
   name: 'source_chunks',
@@ -212,6 +241,85 @@ function storyFields(story) {
   ].filter(Boolean).join('\n');
 }
 
+function adaptPrompt(req, previousError) {
+  const retry = previousError
+    ? `\nYour previous response was invalid: ${previousError}\nRespond again with ONLY the JSON object.`
+    : '';
+  const story = req.story || {};
+  const sources = Array.isArray(req.sources) ? req.sources : [];
+  if (!sources.length) throw new Error('adapt requires a non-empty sources list');
+  const allowSkip = req.allow_skip !== false && !req.continuation;
+  const continuation = Boolean(req.continuation);
+
+  const storyMeta = [
+    story.title ? `feed_title: ${story.title}` : null,
+    story.synopsis ? `feed_synopsis: ${story.synopsis}` : null,
+    story.whyItMatters ? `why_it_matters: ${story.whyItMatters}` : null,
+    story.pulse ? `pulse: ${story.pulse}` : null,
+    story.room ? `room: ${story.room}` : null,
+  ].filter(Boolean).join('\n');
+
+  const sourceBlocks = sources.map((src) => {
+    const header = [
+      `[${src.id}]`,
+      `kind=${src.kind || 'post'}`,
+      src.author ? `author=${src.author}` : null,
+      src.handle ? `handle=${src.handle}` : null,
+      src.title ? `title=${src.title}` : null,
+    ].filter(Boolean).join(' | ');
+    return `${header}\n${String(src.text || '').trim()}`;
+  }).join('\n\n---\n\n');
+
+  const validIds = sources.map((s) => s.id).join(', ');
+  const skipGuidance = allowSkip
+    ? `- Promotional / non-news filter: set "skip": true, "skip_reason": "<short reason>", "headline": "", "caption": "", "beats": [] ONLY when the ENTIRE item is non-news promotional material (a paid course, workshop or hackathon sign-up ad, generic product marketing, newsletter/waitlist plug, or event schedule with no journalistic news value). If a real news story merely links to a marketing or sign-up page, do NOT skip the story — report the real news from the posts and ignore the page's FAQ, CTA, or testimonial boilerplate.`
+    : `- Do NOT skip this story: set "skip": false and "skip_reason": "" and produce at least one broadcast beat.`;
+
+  const continuationGuidance = continuation
+    ? `- This is a continuation batch of additional follow-up sources for an already-introduced story. Do NOT repeat the opening lead; pick up smoothly with reactions, added details, or updates from these sources.`
+    : `- Beat 0 must be a crisp, present-tense broadcast lead that tells a viewer who just tuned in what happened and why it matters right now. End the final beat on a clean takeaway or what comes next.`;
+
+  return `You are a senior broadcast news editor adapting raw social posts and web reporting into a crisp, engaging live television script in the style of BBC News Live.${retry}
+
+Your script will be shown on screen AND read aloud word-for-word by a news anchor while animated editorial visuals cut on every beat.
+
+Story context:
+${storyMeta}
+
+Resolved sources in order (valid source_entry_id values: ${validIds}):
+${sourceBlocks}
+
+Respond with ONLY one JSON object — no markdown fences, no commentary, no reasoning outside the JSON — with exactly these keys:
+{
+  "skip": false,
+  "skip_reason": "",
+  "headline": "<crisp TV chyron headline>",
+  "caption": "<short lower-third context line>",
+  "beats": [
+    {
+      "source_entry_id": "${sources[0].id}",
+      "text": "<2 to 3 crisp spoken BBC-style broadcast sentences>",
+      "visual_brief": "<wordless cinematic scene for this beat>"
+    }
+  ]
+}
+
+Rules:
+${skipGuidance}
+${continuationGuidance}
+- Real journalistic depth, NOT a 2-sentence summary: preserve every substantive fact, finding, mechanism, number, caveat, named researcher or organization, and notable reaction from the supplied sources. Scale naturally to the depth of the reporting (typically 2 to 4 beats for a brief update, 5 to 12+ beats for a deep article with reactions).
+- Cut non-editorial web noise: omit FAQs, event registration instructions, testimonials, sidebar/related links, cookie or subscribe prompts, and duplicate restatements across sources.
+- Write strictly for the ear:
+  * Convert first-person ("we", "I", "our") and second-person ("you", "your") source copy into attributed third-person broadcast prose (e.g. "Researchers at the Broad Institute report...", "Writing on X, Phillip Isola says..."), or brief clearly attributed quotes.
+  * Replace raw social handles with natural spoken names (e.g. "@phillip_isola" -> "Phillip Isola"). Never include URLs, inline link tags like "(X)", hashtags, bullet dots, or emojis.
+  * Express dense symbols, currencies, and metrics cleanly for speech (e.g. "71.3 percent", "400 million dollars").
+  * Add short, natural spoken transitions when moving from an opening post to a linked report or follow-up reactions (e.g. "In the full report...", "Reacting on X, ...").
+- Strictly faithful: invent zero facts, names, numbers, or quotes not present in the supplied sources.
+- Visual pacing: make each beat 2 to 3 crisp spoken sentences (~25 to 55 words, about 10 to 15 seconds of airtime) so visuals cut rhythmically like live television.
+- Every beat must cite one exact source_entry_id from [${validIds}].
+- Each visual_brief describes one distinct, cinematic scene a filmmaker could shoot or paint — vary framing across beats (establishing shot, close-up detail, human/environment moment). NEVER ask for written words: no headlines, titles, captions, labels, signs, banners, slogans, logos, quoted text, charts, diagrams, infographics, maps, or split panels. Screens and documents may appear only in the background.`;
+}
+
 function chunkPrompt(source, previousError) {
   const retry = previousError
     ? `\nYour previous response was invalid: ${previousError}\nRespond again with ONLY the JSON object.`
@@ -369,7 +477,10 @@ rl.on('line', async (line) => {
   try {
     let prompt;
     let schema;
-    if (op === 'chunk') {
+    if (op === 'adapt') {
+      prompt = adaptPrompt(req, req.previous_error);
+      schema = ADAPT_SCHEMA;
+    } else if (op === 'chunk') {
       prompt = chunkPrompt(req.source || {}, req.previous_error);
       schema = CHUNK_SCHEMA;
     } else if (op === 'write') {
@@ -381,7 +492,7 @@ rl.on('line', async (line) => {
     } else {
       throw new Error(`unknown op: ${JSON.stringify(op)}`);
     }
-    const text = await askModel(prompt, schema);
+    const text = await askModel(prompt, schema, { predict: op === 'adapt' ? 3072 : 2048 });
     respond({ id, ok: true, result: { text } });
     log(`request ${id} done`);
   } catch (err) {

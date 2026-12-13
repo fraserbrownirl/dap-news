@@ -87,7 +87,41 @@ _SKIP_TAGS = {
     "button",
     "iframe",
     "template",
+    "dialog",
+    "menu",
+    "select",
+    "option",
+    "figcaption",
 }
+_VOID_TAGS = {
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr",
+}
+_JUNK_ATTR_RE = re.compile(
+    r"(?:^|[\s_/-])("
+    r"faq|faqs|testimonial|testimonials|reviews?|newsletter|subscribe|signup|sign-up|"
+    r"cookie|consent|banner|promo|sponsor|related-posts?|related-articles?|recommended|"
+    r"sidebar|breadcrumb|pagination|comments?|share-buttons?|social-links?|author-bio|"
+    r"navbar|modal|popup|pricing|cta|toc|table-of-contents"
+    r")(?:$|[\s_/-])",
+    re.IGNORECASE,
+)
+_CHROME_LINE_RE = re.compile(
+    r"^(?:[·•|»›]\s*)+|(?:read more|learn more|sign up|subscribe now|register now|join now)\s*[→»!.]*$",
+    re.IGNORECASE,
+)
 _BLOCK_TAGS = {
     "p",
     "h1",
@@ -270,30 +304,64 @@ class _ArticleTextExtractor(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.title = ""
         self._in_title = False
-        self._skip_depth = 0
+        self._skip_stack: list[str] = []
         self._article_depth = 0
         self._article_blocks: list[str] = []
         self._body_blocks: list[str] = []
         self._current: list[str] = []
+
+    @staticmethod
+    def _is_junk_container(tag: str, attrs: list[tuple[str, str | None]]) -> bool:
+        if tag in ("html", "body", "article", "main"):
+            return False
+        for key, value in attrs:
+            if not value:
+                continue
+            k = key.lower()
+            if k in ("class", "id", "role", "aria-label", "data-testid"):
+                if k == "role" and value.lower() in (
+                    "navigation",
+                    "banner",
+                    "contentinfo",
+                    "complementary",
+                    "dialog",
+                    "search",
+                ):
+                    return True
+                if _JUNK_ATTR_RE.search(value):
+                    return True
+        return False
 
     def _flush(self) -> None:
         text = _WS_RE.sub(" ", "".join(self._current)).strip()
         self._current.clear()
         if len(text) < 25:
             return
+        # Drop sidebar link-list items like "· Docker Do You Trust Your Agents?"
+        if text.startswith(("·", "•")) and not re.search(r"[.!?]$", text):
+            return
+        cleaned = _CHROME_LINE_RE.sub("", text).strip()
+        if len(cleaned) < 25:
+            return
         if self._article_depth > 0:
-            self._article_blocks.append(text)
-        self._body_blocks.append(text)
+            self._article_blocks.append(cleaned)
+        self._body_blocks.append(cleaned)
 
     def handle_starttag(self, tag: str, attrs) -> None:
         tag = tag.lower()
         if tag == "title":
             self._in_title = True
             return
-        if tag in _SKIP_TAGS:
-            self._skip_depth += 1
+        if tag in _VOID_TAGS:
+            if tag == "br" and not self._skip_stack:
+                self._flush()
             return
-        if self._skip_depth > 0:
+        if self._skip_stack:
+            self._skip_stack.append(tag)
+            return
+        if tag in _SKIP_TAGS or self._is_junk_container(tag, attrs):
+            self._flush()
+            self._skip_stack.append(tag)
             return
         if tag in ("article", "main"):
             self._article_depth += 1
@@ -305,10 +373,15 @@ class _ArticleTextExtractor(HTMLParser):
         if tag == "title":
             self._in_title = False
             return
-        if tag in _SKIP_TAGS and self._skip_depth > 0:
-            self._skip_depth -= 1
+        if tag in _VOID_TAGS:
             return
-        if self._skip_depth > 0:
+        if self._skip_stack:
+            # Pop matching tag (or unwind to it if malformed HTML skipped an inner close).
+            if tag in self._skip_stack:
+                while self._skip_stack:
+                    popped = self._skip_stack.pop()
+                    if popped == tag:
+                        break
             return
         if tag in _BLOCK_TAGS:
             self._flush()
@@ -319,7 +392,7 @@ class _ArticleTextExtractor(HTMLParser):
         if self._in_title:
             self.title += data
             return
-        if self._skip_depth > 0:
+        if self._skip_stack:
             return
         self._current.append(data)
 
@@ -337,21 +410,37 @@ class _ArticleTextExtractor(HTMLParser):
 
 
 def extract_html_article(raw_html: str, *, max_chars: int = DEFAULT_MAX_PAGE_CHARS) -> tuple[str, str]:
-    """Return ``(title, verbatim_text)`` extracted from an HTML page."""
+    """Return ``(title, cleaned_article_text)`` extracted from an HTML page."""
     parser = _ArticleTextExtractor()
     parser.feed(raw_html)
     parser.close()
     title, body = parser.extract()
     if max_chars > 0 and len(body) > max_chars:
-        # Cut cleanly at a sentence boundary rather than mid-sentence.
-        kept: list[str] = []
+        # Cut cleanly at a paragraph or sentence boundary while preserving paragraph breaks.
+        kept_paragraphs: list[str] = []
         total = 0
-        for sentence in split_sentences(body):
-            if total and total + len(sentence) + 1 > max_chars:
-                break
-            kept.append(sentence)
-            total += len(sentence) + 1
-        body = " ".join(kept)
+        for paragraph in body.split("\n\n"):
+            if not paragraph.strip():
+                continue
+            if total + len(paragraph) + 2 <= max_chars:
+                kept_paragraphs.append(paragraph)
+                total += len(paragraph) + 2
+                continue
+            # Fit as many complete sentences from the last paragraph as possible.
+            rem = max_chars - total
+            partial: list[str] = []
+            used = 0
+            for sentence in split_sentences(paragraph):
+                if used and used + len(sentence) + 1 > rem:
+                    break
+                if not used and len(sentence) > rem and kept_paragraphs:
+                    break
+                partial.append(sentence)
+                used += len(sentence) + 1
+            if partial:
+                kept_paragraphs.append(" ".join(partial))
+            break
+        body = "\n\n".join(kept_paragraphs)
     return title, body
 
 

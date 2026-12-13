@@ -104,6 +104,18 @@ def serve_bundle(bundle, args) -> int:
     return 0
 
 
+def resolve_broadcast_mode(args) -> str:
+    explicit = getattr(args, "broadcast_mode", None)
+    if explicit:
+        return str(explicit)
+    verbatim_flag = getattr(args, "verbatim", None)
+    if verbatim_flag is False:
+        return "summary"
+    if verbatim_flag is True:
+        return "verbatim"
+    return "adapt"
+
+
 def run_preview(args) -> int:
     from .broadcast import MediaError
     from .preview import load_bundle
@@ -130,7 +142,7 @@ def run_preview(args) -> int:
             worker_path=args.worker,
             media_worker_path=args.media_worker,
             timeout=args.timeout,
-            verbatim=getattr(args, "verbatim", True),
+            broadcast_mode=resolve_broadcast_mode(args),
             fetch_remote=getattr(args, "fetch_sources", True),
             animate_beats_limit=getattr(args, "animate_beats", 0),
         )
@@ -222,7 +234,7 @@ def run_air(args, config) -> int:
                 directory,
                 languages,
                 timeout=args.timeout,
-                verbatim=getattr(args, "verbatim", True),
+                broadcast_mode=resolve_broadcast_mode(args),
                 fetch_remote=getattr(args, "fetch_sources", True),
                 prior_sources=prior_sources,
                 animate_beats_limit=getattr(args, "animate_beats", 0),
