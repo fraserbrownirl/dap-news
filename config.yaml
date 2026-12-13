@@ -28,13 +28,14 @@ ingest:
   seen_retention_days: 14
 
 # One stream. The desk throws to a room, the room briefs, the wheel moves on.
-# All 22 News Pulse topics are mapped across the six newsrooms.
+# All 21 daily News Pulse topics (excluding the 100-item innovation-newsletter archive)
+# are mapped across the six newsrooms.
 rooms:
   - id: desk
     name: Desk
     anchor: Alice
     role: desk
-    pulses: [top-20, innovation-newsletter, pr-comms]
+    pulses: [top-20, pr-comms]
     color: "0x142033"
     still: assets/rooms/desk.jpg
   - id: world
