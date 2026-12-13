@@ -191,10 +191,9 @@ def _turn_visual_brief(room: str, speaker: str, guest_name: str, brief: str, tex
     if speaker == "host":
         return anchor_desk_prompt(room, topic)
     return (
-        f"Editorial documentary portrait of an interviewed specialist ({guest_name}) speaking "
-        f"calmly from a warm sunlit studio office with subtle depth of field, relating to "
-        f"{topic}. 35mm broadcast journalism photography, no text, no captions, no lower-thirds, "
-        "no logos, no overlays."
+        f"Editorial 35mm documentary portrait of an interviewed specialist ({guest_name}) speaking "
+        "calmly from a warm sunlit wood-and-glass studio office with soft architectural bokeh and "
+        "clean uncluttered surfaces."
     )
 
 

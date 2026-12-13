@@ -29,13 +29,76 @@ VIDEO_FPS = 16
 VIDEO_STEPS = 20
 # Viewers download AAC: about a tenth of the WAV's size with no audible loss for speech.
 AAC_BITRATE = "64k"
-# The model renders readable lettering poorly, so ask for a wordless scene.
+# Distilled FLUX.2 Klein 4B runs at cfgScale=1 (no negative prompt). Mentioning
+# "no text/logo/headline/map" activates those exact text tokens ("pink elephant"),
+# so keep style cues purely positive, physical, and uncluttered.
 IMAGE_STYLE = (
-    "Single-scene editorial illustration. No headline, caption, title, label, sign or logo text."
+    "Single-frame 35mm documentary photograph, natural lighting, shallow depth of field, "
+    "clean uncluttered physical composition with blank smooth surfaces."
 )
 MOTION_STYLE = (
-    "Subtle natural camera drift and gentle subject motion. No text, captions, or flicker."
+    "Subtle natural camera drift and gentle atmospheric motion in a clean physical scene."
 )
+
+# Deterministic scrubber that removes text-magnet props (screens, overlays, maps,
+# phones, signage, quoted strings, and pink-elephant "no text/logo" clauses) before
+# FLUX.2 Klein 4B sees a visual brief.
+_QUOTED_TEXT_RE = re.compile(r'["“”][^"“”]{1,120}["“”]')
+_PINK_ELEPHANT_RE = re.compile(
+    r"\b(?:no|without|avoid(?:ing)?|never)\s+(?:any\s+)?(?:written\s+)?"
+    r"(?:text|words?|letters?|lettering|headlines?|captions?|titles?|labels?|signs?|"
+    r"signage|banners?|slogans?|logos?|tickers?|maps?|charts?|graphs?|diagrams?|"
+    r"infographics?|overlays?|lower-?thirds?|huds?|watermarks?|screens?|documents?|"
+    r"split\s+panels?|flicker)\b[^.,;]*[.,;]?",
+    re.IGNORECASE,
+)
+_OVERLAY_CLAUSE_RE = re.compile(
+    r"(?:,?\s*(?:followed\s+by|transitioning\s+to|cutting\s+to|with|showing)\s+"
+    r"(?:a|an|the)?\s*(?:close-?up\s+of\s+(?:a|an|the)?\s*)?"
+    r"(?:graphic\s+overlay|weather\s+map|weather\s+radar|radar\s+screen|map\s+of|"
+    r"interactive\s+map|news\s+ticker|lower-?third|hud|infographic|bar\s+chart|"
+    r"line\s+chart|stock\s+chart|dashboard|spreadsheet|webpage|social\s+media\s+post|"
+    r"tweet|newspaper\s+front\s+page|alert\s+on\s+a\s+smartphone)[^.]*)",
+    re.IGNORECASE,
+)
+_TEXT_PROP_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:weather\s+)?(?:radar\s+)?(?:computer\s+|laptop\s+|tablet\s+|"
+            r"smartphone\s+|phone\s+|mobile\s+|led\s+|digital\s+|tv\s+|video\s+|"
+            r"display\s+|data\s+)?(?:screens?|monitors?|displays?|dashboards?|"
+            r"smartphones?|tablets?|laptops?)\b",
+            re.IGNORECASE,
+        ),
+        "architectural glass surface",
+    ),
+    (
+        re.compile(
+            r"\b(?:billboards?|street\s+signs?|road\s+signs?|neon\s+signs?|"
+            r"signage|banners?|posters?|whiteboards?|chalkboards?|newspapers?|"
+            r"magazines?|documents?|blueprints?|maps?|charts?|graphs?|diagrams?|"
+            r"infographics?|logos?|headlines?|captions?|tickers?|overlays?)\b",
+            re.IGNORECASE,
+        ),
+        "clean minimalist architecture",
+    ),
+)
+
+
+def sanitize_visual_brief(visual_brief: str) -> str:
+    """Scrub text-magnet props and pink-elephant negations from a FLUX visual brief."""
+    cleaned = str(visual_brief or "").strip()
+    cleaned = _QUOTED_TEXT_RE.sub("", cleaned)
+    cleaned = _OVERLAY_CLAUSE_RE.sub("", cleaned)
+    cleaned = _PINK_ELEPHANT_RE.sub("", cleaned)
+    for pattern, replacement in _TEXT_PROP_SUBS:
+        cleaned = pattern.sub(replacement, cleaned)
+    cleaned = re.sub(r"\s+([,.;:])", r"\1", cleaned)
+    cleaned = re.sub(r"([,;:])\s*([,.;:])+", r"\2", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,;:-")
+    if len(cleaned) < 12:
+        return "Wide atmospheric 35mm documentary photograph of a sunlit modern city street"
+    return cleaned
 
 log = logging.getLogger(__name__)
 
@@ -55,11 +118,11 @@ def content_key(*parts: object) -> str:
 
 
 def image_prompt(visual_brief: str) -> str:
-    return f"{visual_brief}\n{IMAGE_STYLE}"
+    return f"{sanitize_visual_brief(visual_brief)}\n{IMAGE_STYLE}"
 
 
 def motion_prompt(visual_brief: str) -> str:
-    return f"{visual_brief}. {MOTION_STYLE}"
+    return f"{sanitize_visual_brief(visual_brief)}. {MOTION_STYLE}"
 
 
 def image_seed(beat_id: str) -> int:

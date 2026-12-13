@@ -80,23 +80,21 @@ ROOM_ANCHORS: dict[str, dict[str, str]] = {
 
 
 def anchor_desk_prompt(room: str | None, story_visual_brief: str) -> str:
-    """Build a wide, three-quarter live TV studio desk prompt for a visit's opening beat."""
+    """Build a wide, three-quarter live TV studio desk prompt for a visit's opening beat.
+
+    Avoids mentioning screens, overlays, or negated text words ("pink elephant"
+    triggers on cfgScale=1 FLUX.2 Klein 4B) so the rendered studio stays crisp
+    and completely free of garbled AI lettering.
+    """
     slug = (room or "desk").strip().lower()
     spec = ROOM_ANCHORS.get(slug, ROOM_ANCHORS["desk"])
-    backdrop = " ".join(str(story_visual_brief or "").split()).strip().rstrip(".")
-    backdrop_clause = (
-        f" Behind the desk, a large seamless recessed studio screen displays a softly lit, "
-        f"wordless visual scene of {backdrop}."
-        if backdrop
-        else ""
-    )
     return (
         f"Wide three-quarter live television broadcast studio photograph of {spec['presenter']} "
-        f"seated naturally at {spec['studio']}, angled slightly toward the studio camera in a "
-        f"calm BBC News editorial framing.{backdrop_clause} "
-        "Cinematic 35mm documentary broadcast lighting, natural depth of field, medium-wide shot "
-        "(never a tight face close-up). No text, no headlines, no lower-thirds, no logos, no "
-        "tickers, no captions, no maps, no overlays, no letters anywhere in the frame."
+        f"seated naturally at {spec['studio']}, angled slightly toward the studio camera in calm "
+        "BBC News editorial framing, hands resting comfortably on the polished desk, warm softly "
+        "blurred architectural glass and timber studio backdrop behind the presenter. "
+        "Cinematic 35mm documentary broadcast lighting, medium-wide framing, shallow depth of "
+        "field, clean uncluttered minimalist studio surfaces."
     )
 
 
@@ -106,6 +104,5 @@ def anchor_motion_prompt(room: str | None) -> str:
     spec = ROOM_ANCHORS.get(slug, ROOM_ANCHORS["desk"])
     return (
         f"Slow, steady television studio camera glide across {spec['studio']} with the presenter "
-        "seated calmly at the desk, subtle ambient light shift, smooth broadcast framing, "
-        "no sudden movement, no text or overlays."
+        "seated calmly at the desk, subtle ambient studio light shift, smooth broadcast framing."
     )

@@ -570,10 +570,33 @@ def test_anchor_desk_applies_only_to_opening_beat_of_visit(tmp_path, monkeypatch
     assert len(animate_prompts) == 4
     # Only Story 0 Beat 0 uses the newsroom anchor desk framing and gentle desk motion.
     assert "live television broadcast studio" in plate_prompts[0].lower()
-    assert "Robot in lab" in plate_prompts[0]
+    assert "screen" not in plate_prompts[0].lower()
+    assert "no text" not in plate_prompts[0].lower()
     assert all("live television broadcast studio" not in p.lower() for p in plate_prompts[1:])
     assert "slow, steady television studio camera" in animate_prompts[0].lower()
     assert all("slow, steady television studio camera" not in p.lower() for p in animate_prompts[1:])
+
+
+def test_sanitize_visual_brief_removes_screens_overlays_quotes_and_pink_elephants():
+    from news_channel.live.broadcast import image_prompt, sanitize_visual_brief
+
+    raw = (
+        'Slow-motion shot of rain on an Orlando street, followed by a graphic overlay '
+        'showing a map of Central Florida. A person checks a weather radar screen with '
+        '"STORM ALERT" and no text, no logos, no headlines.'
+    )
+    cleaned = sanitize_visual_brief(raw)
+    low = cleaned.lower()
+    assert "rain on an orlando street" in low
+    assert "graphic overlay" not in low
+    assert "map" not in low
+    assert "radar screen" not in low
+    assert "storm alert" not in low
+    assert "no text" not in low
+    assert "no logos" not in low
+    prompt = image_prompt(raw).lower()
+    assert "no headline" not in prompt
+    assert "no text" not in prompt
 
 
 def test_interview_inbox_scan_and_multilingual_dual_voice_packaging(tmp_path):

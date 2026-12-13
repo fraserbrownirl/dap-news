@@ -590,3 +590,40 @@ test('studio upload routes stay separate from editions/ and coordinator schedule
     Date.now = origNow;
   }
 });
+
+test('publishing fresh news during an old replay hands off in 15s instead of waiting for full loop', async () => {
+  const bucket = new FakeR2();
+  seedEdition(bucket, 'old-replay');
+  seedEdition(bucket, 'fresh-news');
+  const ctx = context();
+  const coordinator = new ChannelCoordinator(ctx, coordinatorEnv(bucket));
+
+  const origNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  Date.now = () => fakeNow;
+  try {
+    const oldEd = { ...descriptor('old-replay', '2026-12-11T05:00:00Z'), room: 'technology', pulse: 'ai' };
+    oldEd.channels.en.duration = 3600; // 1-hour legacy edition
+    assert.equal((await coordinator.fetch(publishRequest(oldEd))).status, 200);
+
+    // Advance into replay cycle 1 (5 minutes into second loop -> 55 min left in loop).
+    fakeNow += 3900 * 1000;
+    const fresh = { ...descriptor('fresh-news', '2026-12-13T07:00:00Z'), room: 'world', pulse: 'world' };
+    fresh.channels.en.duration = 600;
+    assert.equal((await coordinator.fetch(publishRequest(fresh))).status, 200);
+
+    const status = await (await coordinator.fetch(new Request('https://coordinator/channel?view=status'))).json();
+    assert.equal(status.replay, true);
+    assert.equal(status.next.generation, 'fresh-news');
+    // Scheduled 15 seconds from publish, NOT 3300 seconds!
+    assert.ok(status.next.in <= 15.5, `expected <=15.5s, got ${status.next.in}`);
+
+    // 16s later, fresh-news is live.
+    fakeNow += 16 * 1000;
+    const live = await (await coordinator.fetch(new Request('https://coordinator/channel?view=status'))).json();
+    assert.equal(live.generation, 'fresh-news');
+    assert.equal(live.replay, false);
+  } finally {
+    Date.now = origNow;
+  }
+});

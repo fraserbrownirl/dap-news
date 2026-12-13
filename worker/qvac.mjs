@@ -317,7 +317,7 @@ ${continuationGuidance}
 - Strictly faithful: invent zero facts, names, numbers, or quotes not present in the supplied sources.
 - Visual pacing: make each beat 2 to 3 crisp spoken sentences (~25 to 55 words, about 10 to 15 seconds of airtime) so visuals cut rhythmically like live television.
 - Every beat must cite one exact source_entry_id from [${validIds}].
-- Each visual_brief describes one distinct, real-world cinematic photograph or scene a filmmaker could shoot — vary framing across beats (establishing shot, close-up detail, human/environment moment). NEVER ask for written words, graphic overlays, weather maps, radar screens, lower-thirds, HUDs, headlines, titles, captions, labels, signs, banners, slogans, logos, quoted text, charts, diagrams, infographics, maps, or split panels. Screens and documents may appear only softly out-of-focus in the background.`;
+- Each visual_brief describes ONE concrete, real-world physical photograph — landscapes, weather, architecture, laboratories, vehicles, machinery, or people in action — varying framing across beats (wide shot, close-up physical detail, atmospheric moment). NEVER include any surface that carries writing or graphics: NO screens, monitors, smartphones, tablets, laptops, TVs, radar displays, dashboards, newspapers, books, documents, whiteboards, signs, billboards, storefronts, jerseys, flags with words, maps, charts, graphs, logos, or graphic overlays. Also do NOT write negative phrases like "no text" inside visual_brief — describe only the pure physical scene.`;
 }
 
 function chunkPrompt(source, previousError) {

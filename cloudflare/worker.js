@@ -455,8 +455,14 @@ export class ChannelCoordinator {
         await this.ctx.storage.put('current', edition);
       } else {
         const duration = editionDuration(current.channels) * 1000;
-        const elapsed = Math.max(0, Date.now() - current.started);
-        const transitionStart = current.started + (Math.floor(elapsed / duration) + 1) * duration;
+        const now = Date.now();
+        const elapsed = Math.max(0, now - current.started);
+        const cycleEnd = current.started + (Math.floor(elapsed / duration) + 1) * duration;
+        // Never interrupt a fresh live bulletin, but when the channel is only looping
+        // an old replay (replayCount > 0), transition cleanly in 15s so fresh news airs promptly.
+        const transitionStart = current.replayCount > 0
+          ? Math.min(cycleEnd, now + 15_000)
+          : cycleEnd;
         const manifest = await this.getStudioManifest();
         const transition = this.resolveTransition(manifest, current.room, edition.room);
         const narrationStart = transition

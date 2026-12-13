@@ -92,7 +92,11 @@ class ChannelState:
                     "replay_count": 0,
                 }
             else:
-                transition_start = self._cycle_end(self.current, now)
+                cycle_end = self._cycle_end(self.current, now)
+                if self.current.get("replay_count", 0) > 0:
+                    transition_start = min(cycle_end, now + timedelta(seconds=15))
+                else:
+                    transition_start = cycle_end
                 from_room = self._bundle_room(self.current["bundle"])
                 to_room = self._bundle_room(bundle)
                 transition = self._resolve_transition(from_room, to_room)
