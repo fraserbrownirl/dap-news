@@ -82,6 +82,12 @@ def main(argv: list[str] | None = None, worker_factory=None) -> int:
         default=0,
         help="Animate up to N generated beat stills with QVAC Wan 2.1 I2V (0 disables)",
     )
+    preview_p.add_argument(
+        "--anchor-desk",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Render the room presenter at the studio desk on the visit's opening beat",
+    )
 
     air_p = sub.add_parser("air", help="Run the nonstop local QVAC news channel")
     air_p.add_argument("--edition-file", action="append", default=[])
@@ -130,6 +136,17 @@ def main(argv: list[str] | None = None, worker_factory=None) -> int:
         "--overlap-speech",
         action="store_true",
         help="Run CPU Supertonic 3 speech concurrently with GPU images/video (for dedicated-GPU hosts)",
+    )
+    air_p.add_argument(
+        "--anchor-desk",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Render the room presenter at the studio desk on the visit's opening beat",
+    )
+    air_p.add_argument(
+        "--interview-inbox",
+        default=None,
+        help="Inbox directory scanned for exported interview packets (default: <output-dir>/interviews/inbox)",
     )
     air_p.add_argument(
         "--max-stories-per-edition",

@@ -9,6 +9,7 @@ import unicodedata
 import wave
 from pathlib import Path
 
+from .anchors import anchor_desk_prompt, anchor_motion_prompt
 from .presentation import build_timeline
 from .types import BroadcastDocument
 from .worker import WorkerError
@@ -284,6 +285,8 @@ def narrate_beats(
     assets_dir: Path,
     timeout: float | None = None,
     language: str = "en",
+    *,
+    voices: list[str] | None = None,
 ) -> tuple[list[Path], list[float]]:
     """Narrate each beat, reusing any WAV already made from the same text."""
     if not document.beats:
@@ -291,26 +294,31 @@ def narrate_beats(
     assets_dir.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
     durations: list[float] = []
-    for beat in document.beats:
+    for index, beat in enumerate(document.beats):
         spoken = sanitize_for_speech(beat.text)
+        voice = voices[index] if voices and index < len(voices) and voices[index] else "F1"
         wav_path: Path | None = None
         for _attempt in range(4):
-            key = content_key(language, SPEECH_SAMPLE_RATE, spoken)
+            key = (
+                content_key(language, SPEECH_SAMPLE_RATE, spoken)
+                if voice == "F1"
+                else content_key(language, SPEECH_SAMPLE_RATE, voice, spoken)
+            )
             candidate = assets_dir / f"{beat.id}-{language}-{key}.wav"
             if candidate.is_file():
                 wav_path = candidate
                 break
             try:
-                response = media_worker.request(
-                    {
-                        "op": "speak",
-                        "text": spoken,
-                        "language": language,
-                        "sampleRate": SPEECH_SAMPLE_RATE,
-                        "output": str(candidate),
-                    },
-                    timeout=timeout,
-                )
+                req: dict[str, object] = {
+                    "op": "speak",
+                    "text": spoken,
+                    "language": language,
+                    "sampleRate": SPEECH_SAMPLE_RATE,
+                    "output": str(candidate),
+                }
+                if voice != "F1":
+                    req["voice"] = voice
+                response = media_worker.request(req, timeout=timeout)
                 wav_path = Path(response["result"]["path"])
                 break
             except WorkerError as err:
@@ -339,9 +347,14 @@ def generate_images(
     assets_dir: Path,
     fallback_path: Path,
     timeout: float | None = None,
+    *,
+    opening_anchor_room: str | None = None,
 ) -> list[Path]:
     """One image per beat, reusing any image made from the same prompt.
 
+    When ``opening_anchor_room`` is provided, Beat 0 renders that room's
+    signature presenter at the studio desk with the story's scene on the
+    backdrop; every subsequent beat renders full-screen story artwork.
     A failed or empty image falls back to the room still for that beat; the
     fallback is not cached, so a later run tries the image again.
     """
@@ -349,8 +362,11 @@ def generate_images(
     if not fallback_path.is_file():
         raise MediaError(f"fallback still does not exist: {fallback_path}")
     images: list[Path] = []
-    for beat in document.beats:
-        prompt = image_prompt(beat.visual_brief)
+    for index, beat in enumerate(document.beats):
+        if opening_anchor_room and index == 0:
+            prompt = anchor_desk_prompt(opening_anchor_room, beat.visual_brief)
+        else:
+            prompt = image_prompt(beat.visual_brief)
         key = content_key(prompt, IMAGE_STEPS, IMAGE_SIZE)
         output = assets_dir / f"{beat.id}-{key}.png"
         webp_output = assets_dir / f"{beat.id}-{key}.webp"
@@ -396,6 +412,7 @@ def animate_beats(
     *,
     budget: int | None = None,
     timeout: float | None = None,
+    opening_anchor_room: str | None = None,
 ) -> list[Path | None]:
     """Optionally animate generated beat stills via QVAC image-to-video.
 
@@ -406,7 +423,7 @@ def animate_beats(
     assets_dir.mkdir(parents=True, exist_ok=True)
     clips: list[Path | None] = []
     remaining = None if budget is None or budget < 0 else budget
-    for beat, still in zip(document.beats, image_paths):
+    for index, (beat, still) in enumerate(zip(document.beats, image_paths)):
         if remaining is not None and remaining <= 0:
             clips.append(None)
             continue
@@ -414,7 +431,10 @@ def animate_beats(
         if still.parent != assets_dir or not still.is_file():
             clips.append(None)
             continue
-        prompt = motion_prompt(beat.visual_brief)
+        if opening_anchor_room and index == 0:
+            prompt = anchor_motion_prompt(opening_anchor_room)
+        else:
+            prompt = motion_prompt(beat.visual_brief)
         key = content_key(
             still.name, prompt, VIDEO_FRAMES, VIDEO_FPS, VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_STEPS
         )

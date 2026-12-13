@@ -7,9 +7,14 @@
  */
 
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 export const MIC_SAMPLE_RATE = 16000;
 export const TTS_SAMPLE_RATE = 24000;
+const MAX_PENDING_GUEST_PCM_BYTES = MIC_SAMPLE_RATE * 4 * 60; // 60s of 16 kHz f32le
+const VALID_ROOMS = new Set(['desk', 'world', 'technology', 'markets', 'security', 'planet']);
 
 export const ASR_PROFILES = {
   'whisper-tiny': {
@@ -81,6 +86,29 @@ export function int16ArrayToBuffer(samples) {
 export function pcmToWav(samples, sampleRate = TTS_SAMPLE_RATE) {
   const pcm = int16ArrayToBuffer(samples);
   return Buffer.concat([createWavHeader(pcm.length, sampleRate), pcm]);
+}
+
+export function resampleF32ToInt16Wav(
+  f32Buffer,
+  srcRate = MIC_SAMPLE_RATE,
+  dstRate = TTS_SAMPLE_RATE,
+) {
+  const srcCount = Math.floor((f32Buffer?.byteLength || 0) / 4);
+  if (srcCount === 0) return null;
+  const view = new Float32Array(f32Buffer.buffer, f32Buffer.byteOffset, srcCount);
+  const dstCount = Math.max(1, Math.round((srcCount * dstRate) / srcRate));
+  const out = Buffer.alloc(dstCount * 2);
+  const ratio = srcCount / dstCount;
+  for (let i = 0; i < dstCount; i += 1) {
+    const pos = i * ratio;
+    const idx = Math.min(srcCount - 1, Math.floor(pos));
+    const next = Math.min(srcCount - 1, idx + 1);
+    const frac = pos - idx;
+    const sample = view[idx] + (view[next] - view[idx]) * frac;
+    const clamped = Math.max(-1, Math.min(1, sample));
+    out.writeInt16LE(Math.round(clamped * 32767), i * 2);
+  }
+  return Buffer.concat([createWavHeader(out.length, dstRate), out]);
 }
 
 export function isMeaningfulTranscript(text) {
@@ -263,6 +291,9 @@ export class InterviewSession extends EventEmitter {
     this.speaking = false;
     this.bargeInFrames = 0;
     this.turns = [];
+    this.recordedTurns = [];
+    this._pendingGuestPcm = [];
+    this._pendingGuestPcmBytes = 0;
     this.closed = false;
     this._asrLoop = null;
   }
@@ -286,6 +317,9 @@ export class InterviewSession extends EventEmitter {
     this.brief = brief || '';
     this.history = [{ role: 'system', content: buildInterviewerSystemPrompt(this.brief) }];
     this.turns = [];
+    this.recordedTurns = [];
+    this._pendingGuestPcm = [];
+    this._pendingGuestPcmBytes = 0;
   }
 
   async _consumeAsr(stream) {
@@ -306,6 +340,13 @@ export class InterviewSession extends EventEmitter {
 
   pushAudio(pcmF32Buffer) {
     if (this.closed || !pcmF32Buffer?.byteLength) return;
+    const copy = Buffer.from(pcmF32Buffer);
+    this._pendingGuestPcm.push(copy);
+    this._pendingGuestPcmBytes += copy.byteLength;
+    while (this._pendingGuestPcmBytes > MAX_PENDING_GUEST_PCM_BYTES && this._pendingGuestPcm.length > 1) {
+      const dropped = this._pendingGuestPcm.shift();
+      this._pendingGuestPcmBytes -= dropped.byteLength;
+    }
     if (this.speaking) {
       const rms = computeRms(pcmF32Buffer);
       if (rms >= this.bargeInRmsThreshold) {
@@ -371,14 +412,27 @@ export class InterviewSession extends EventEmitter {
       interrupted: false,
     };
 
+    const guestPcm = this._pendingGuestPcmBytes
+      ? Buffer.concat(this._pendingGuestPcm)
+      : null;
+    this._pendingGuestPcm = [];
+    this._pendingGuestPcmBytes = 0;
+    const guestWav = guestPcm ? resampleF32ToInt16Wav(guestPcm, MIC_SAMPLE_RATE, TTS_SAMPLE_RATE) : null;
+
     let rawReply = '';
     let pendingText = '';
     let chunkSeq = 0;
     let inThink = false;
+    const hostPcmChunks = [];
+    let hostSampleRate = TTS_SAMPLE_RATE;
 
     const emitWav = (samples, sampleRate, spokenText) => {
       if (this.activeTurnId !== turnId || !samples || !samples.length) return;
-      const wav = pcmToWav(samples, sampleRate || TTS_SAMPLE_RATE);
+      const rate = sampleRate || TTS_SAMPLE_RATE;
+      hostSampleRate = rate;
+      const pcm = int16ArrayToBuffer(samples);
+      hostPcmChunks.push(pcm);
+      const wav = Buffer.concat([createWavHeader(pcm.length, rate), pcm]);
       if (metrics.firstAudioMs === null) {
         metrics.firstAudioMs = Date.now() - endOfTurnAt;
       }
@@ -388,7 +442,7 @@ export class InterviewSession extends EventEmitter {
         turnId,
         seq: chunkSeq,
         text: spokenText,
-        sampleRate: sampleRate || TTS_SAMPLE_RATE,
+        sampleRate: rate,
         wavBase64: wav.toString('base64'),
         bytes: wav.length,
         latencyMs: Date.now() - endOfTurnAt,
@@ -494,9 +548,101 @@ export class InterviewSession extends EventEmitter {
     if (finalReply) {
       this.history.push({ role: 'assistant', content: finalReply });
     }
+    const hostPcm = hostPcmChunks.length ? Buffer.concat(hostPcmChunks) : null;
+    const hostWav = hostPcm ? Buffer.concat([createWavHeader(hostPcm.length, hostSampleRate), hostPcm]) : null;
+    this.recordedTurns.push({
+      turnId,
+      guestTranscript: cleaned,
+      guestWav,
+      assistantReply: finalReply,
+      hostWav,
+      at: endOfTurnAt,
+    });
     this.turns.push(metrics);
     this.emit('turn_complete', metrics);
     return metrics;
+  }
+
+  exportPacket(inboxDir, {
+    headline = '',
+    guestName = 'Guest',
+    guestTitle = '',
+    hostName = 'Alice',
+    room = 'desk',
+    sourceUrl = 'https://dap.news',
+    brief = '',
+  } = {}) {
+    if (!inboxDir) throw new Error('inboxDir is required to export an interview');
+    if (!this.recordedTurns.length) {
+      throw new Error('no completed interview turns to export');
+    }
+    const cleanRoom = VALID_ROOMS.has(String(room || '').toLowerCase())
+      ? String(room).toLowerCase()
+      : 'desk';
+    const cleanGuest = String(guestName || 'Guest').trim() || 'Guest';
+    const cleanHost = String(hostName || 'Alice').trim() || 'Alice';
+    const cleanHeadline = String(headline || '').trim() || `Live interview with ${cleanGuest}`;
+    const createdAt = new Date().toISOString();
+    const digest = createHash('sha256')
+      .update(`${createdAt}\n${cleanHeadline}\n${this.recordedTurns.length}`)
+      .digest('hex')
+      .slice(0, 12);
+    const id = `interview-${digest}`;
+
+    mkdirSync(inboxDir, { recursive: true });
+    const stageDir = join(inboxDir, `.tmp-${id}`);
+    const finalDir = join(inboxDir, id);
+    mkdirSync(stageDir, { recursive: true });
+
+    const turns = [];
+    let seq = 0;
+    for (const item of this.recordedTurns) {
+      if (item.guestTranscript) {
+        const entry = {
+          speaker: 'guest',
+          name: cleanGuest,
+          text: item.guestTranscript,
+        };
+        if (item.guestWav?.length) {
+          const filename = `turn-${String(seq).padStart(2, '0')}-guest.wav`;
+          writeFileSync(join(stageDir, filename), item.guestWav);
+          entry.audio = filename;
+        }
+        turns.push(entry);
+        seq += 1;
+      }
+      if (item.assistantReply) {
+        const entry = {
+          speaker: 'host',
+          name: cleanHost,
+          text: item.assistantReply,
+        };
+        if (item.hostWav?.length) {
+          const filename = `turn-${String(seq).padStart(2, '0')}-host.wav`;
+          writeFileSync(join(stageDir, filename), item.hostWav);
+          entry.audio = filename;
+        }
+        turns.push(entry);
+        seq += 1;
+      }
+    }
+
+    const packet = {
+      id,
+      createdAt,
+      room: cleanRoom,
+      headline: cleanHeadline,
+      caption: guestTitle ? `${cleanGuest}, ${guestTitle}` : `Interview with ${cleanGuest}`,
+      guestName: cleanGuest,
+      guestTitle: String(guestTitle || '').trim(),
+      hostName: cleanHost,
+      sourceUrl: String(sourceUrl || 'https://dap.news').trim() || 'https://dap.news',
+      brief: String(brief || this.brief || '').trim(),
+      turns,
+    };
+    writeFileSync(join(stageDir, 'interview.json'), `${JSON.stringify(packet, null, 2)}\n`, 'utf8');
+    renameSync(stageDir, finalDir);
+    return { id, path: finalDir, turns: turns.length, packet };
   }
 
   async close() {

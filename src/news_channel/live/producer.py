@@ -194,6 +194,7 @@ def produce_stories(
     animate_beats_limit: int = 0,
     speech_workers: int = 1,
     overlap_speech: bool = False,
+    anchor_desk: bool = False,
 ) -> dict:
     """Produce one multilingual channel from complete stories.
 
@@ -340,16 +341,31 @@ def produce_stories(
                     lap(f"speech_{language}_seconds")
                 media.request({"op": "release", "family": "speech"}, timeout=timeout)
             images = []
-            for story, documents in zip(active_stories, story_documents):
+            for story_index, (story, documents) in enumerate(zip(active_stories, story_documents)):
                 fallback = Path("assets/rooms") / f"{story.room or 'desk'}.jpg"
-                images.append(generate_images(media, documents["en"], assets_dir, fallback, timeout))
+                opening_room = (story.room or "desk") if (anchor_desk and story_index == 0) else None
+                images.append(
+                    generate_images(
+                        media,
+                        documents["en"],
+                        assets_dir,
+                        fallback,
+                        timeout,
+                        opening_anchor_room=opening_room,
+                    )
+                )
             media.request({"op": "release", "family": "image"}, timeout=timeout)
             lap("image_seconds")
             videos: list[list[Path | None]] = [[None] * len(paths) for paths in images]
             if animate_beats_limit != 0:
                 remaining: int | None = None if animate_beats_limit < 0 else animate_beats_limit
                 videos = []
-                for documents, story_images in zip(story_documents, images):
+                for story_index, (story, documents, story_images) in enumerate(
+                    zip(active_stories, story_documents, images)
+                ):
+                    opening_room = (
+                        (story.room or "desk") if (anchor_desk and story_index == 0) else None
+                    )
                     story_videos = animate_beats(
                         media,
                         documents["en"],
@@ -357,6 +373,7 @@ def produce_stories(
                         assets_dir,
                         budget=remaining,
                         timeout=timeout,
+                        opening_anchor_room=opening_room,
                     )
                     if remaining is not None:
                         remaining -= sum(1 for clip in story_videos if clip is not None)

@@ -506,3 +506,171 @@ def test_producer_animates_all_beats_when_limit_is_negative_one(tmp_path, monkey
     for timeline in bundle["channels"].values():
         assert all(beat.get("video", "").endswith(".mp4") for beat in timeline["beats"])
     assert len([r for r in media.requests if r["op"] == "animate"]) == 2
+
+
+def test_anchor_desk_applies_only_to_opening_beat_of_visit(tmp_path, monkeypatch):
+    from news_channel.live import broadcast
+    from news_channel.live.anchors import anchor_desk_prompt, anchor_motion_prompt
+    from news_channel.live.producer import produce_stories
+    from news_channel.live.types import Story
+    from tests.fakes import FakeWorker, localize_json_response, write_json_response
+
+    assert "live television broadcast studio" in anchor_desk_prompt("technology", "A robot arm").lower()
+    assert "slow, steady television studio camera" in anchor_motion_prompt("technology").lower()
+
+    def fake_encode(raw_video: Path, output: Path) -> Path:
+        output.write_bytes(b"mp4-bytes")
+        return output
+
+    monkeypatch.setattr(broadcast, "encode_h264_mp4", fake_encode)
+
+    s1 = Story("s1", "First", "Summary 1", "https://example.test/1", room="technology")
+    s2 = Story("s2", "Second", "Summary 2", "https://example.test/2", room="technology")
+    w = FakeWorker(
+        {
+            "write": [
+                write_json_response(
+                    headline="First",
+                    caption="First",
+                    sentences=["A.", "B."],
+                    beats=[
+                        {"sentence_start": 0, "sentence_end": 0, "visual_brief": "Robot in lab"},
+                        {"sentence_start": 1, "sentence_end": 1, "visual_brief": "Sensor close-up"},
+                    ],
+                ),
+                write_json_response(
+                    headline="Second",
+                    caption="Second",
+                    sentences=["C.", "D."],
+                    beats=[
+                        {"sentence_start": 0, "sentence_end": 0, "visual_brief": "Solar array"},
+                        {"sentence_start": 1, "sentence_end": 1, "visual_brief": "Grid room"},
+                    ],
+                ),
+            ],
+            "localize": [
+                localize_json_response(texts=["A es.", "B es."]),
+                localize_json_response(texts=["C es.", "D es."]),
+            ],
+        }
+    )
+    media = StartableMedia()
+    produce_stories(
+        [s1, s2],
+        tmp_path,
+        ["en", "es"],
+        text_worker=w,
+        media_worker=media,
+        animate_beats_limit=-1,
+        anchor_desk=True,
+    )
+    plate_prompts = [r["prompt"] for r in media.requests if r["op"] == "plate"]
+    animate_prompts = [r["prompt"] for r in media.requests if r["op"] == "animate"]
+    assert len(plate_prompts) == 4
+    assert len(animate_prompts) == 4
+    # Only Story 0 Beat 0 uses the newsroom anchor desk framing and gentle desk motion.
+    assert "live television broadcast studio" in plate_prompts[0].lower()
+    assert "Robot in lab" in plate_prompts[0]
+    assert all("live television broadcast studio" not in p.lower() for p in plate_prompts[1:])
+    assert "slow, steady television studio camera" in animate_prompts[0].lower()
+    assert all("slow, steady television studio camera" not in p.lower() for p in animate_prompts[1:])
+
+
+def test_interview_inbox_scan_and_multilingual_dual_voice_packaging(tmp_path):
+    import json
+
+    from news_channel.live.interviews import (
+        archive_interview_packet,
+        produce_interview_edition,
+        scan_interview_inbox,
+    )
+    from tests.fakes import FakeWorker, localize_json_response
+
+    inbox = tmp_path / "inbox"
+    pkt = inbox / "interview-abc123"
+    pkt.mkdir(parents=True)
+
+    # Write real 24 kHz mono guest & host WAVs (1.0s each).
+    for fname in ("turn-00-guest.wav", "turn-01-host.wav"):
+        with wave.open(str(pkt / fname), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\0\0" * 24000)
+
+    (pkt / "interview.json").write_text(
+        json.dumps(
+            {
+                "id": "interview-abc123",
+                "createdAt": "2026-12-13T07:00:00Z",
+                "room": "technology",
+                "headline": "Exclusive: Inside the Rotterdam Battery Trial",
+                "caption": "Dr. Jane Doe, Grid Labs",
+                "guestName": "Dr. Jane Doe",
+                "hostName": "Alice",
+                "sourceUrl": "https://dap.news",
+                "brief": "Grid-scale solid-state storage trial.",
+                "turns": [
+                    {
+                        "speaker": "guest",
+                        "name": "Dr. Jane Doe",
+                        "text": "Thermal balancing held steady below two degrees.",
+                        "audio": "turn-00-guest.wav",
+                    },
+                    {
+                        "speaker": "host",
+                        "name": "Alice",
+                        "text": "How quickly can utilities scale this architecture?",
+                        "audio": "turn-01-host.wav",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    editions = scan_interview_inbox(inbox)
+    assert len(editions) == 1
+    edition = editions[0]
+    assert edition.pulse == "interview"
+    assert edition.room == "technology"
+
+    tw = FakeWorker(
+        {
+            "localize": [
+                localize_json_response(
+                    headline="Exclusiva: Prueba de baterías en Róterdam",
+                    caption="Dra. Jane Doe, Grid Labs",
+                    texts=[
+                        "Dra. Jane Doe: El equilibrio térmico se mantuvo por debajo de dos grados.",
+                        "Alice: ¿Qué tan rápido pueden escalar esta arquitectura las empresas eléctricas?",
+                    ],
+                )
+            ]
+        }
+    )
+    media = StartableMedia()
+    out_dir = tmp_path / "out"
+    bundle = produce_interview_edition(
+        edition,
+        out_dir,
+        ["en", "es"],
+        text_worker=tw,
+        media_worker=media,
+    )
+    assert set(bundle["channels"].keys()) == {"en", "es"}
+    assert len(bundle["channels"]["en"]["beats"]) == 2
+    assert bundle["channels"]["en"]["beats"][0]["source_kind"] == "interview"
+
+    # English reused the real recorded WAVs (zero `en` speak calls), while Spanish dubbed
+    # guest in M1 and host in default F1!
+    speak_reqs = [r for r in media.requests if r["op"] == "speak"]
+    assert all(r["language"] == "es" for r in speak_reqs)
+    assert len(speak_reqs) == 2
+    assert speak_reqs[0].get("voice") == "M1"
+    assert speak_reqs[1].get("voice", "F1") == "F1"
+
+    archived = archive_interview_packet(pkt, tmp_path / "processed")
+    assert archived is not None and archived.is_dir()
+    assert not pkt.exists()
+    assert scan_interview_inbox(inbox) == []

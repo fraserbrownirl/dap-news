@@ -9,10 +9,11 @@
     body { margin: 0; background: #0d131c; color: #e8eef7; padding: 24px; max-width: 820px; margin-inline: auto; }
     h1 { font-size: 1.25rem; margin: 0 0 12px; }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
-    input, textarea, button { font: inherit; border-radius: 6px; border: 1px solid #2a3a52; background: #141e2c; color: #e8eef7; padding: 8px 12px; }
+    input, textarea, select, button { font: inherit; border-radius: 6px; border: 1px solid #2a3a52; background: #141e2c; color: #e8eef7; padding: 8px 12px; }
     input[type="password"] { flex: 1; min-width: 240px; }
     textarea { width: 100%; min-height: 90px; box-sizing: border-box; }
     button { cursor: pointer; background: #1f4b7a; border-color: #2f6aa8; }
+    button.publish { background: #1d6b4a; border-color: #2c9668; }
     button.danger { background: #7a2323; border-color: #a83232; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     .status { font-size: 0.9rem; color: #9cb4d4; margin-bottom: 14px; }
@@ -37,6 +38,19 @@
   <div class="row">
     <button id="resetBtn" disabled>Apply Story Brief</button>
     <span class="status" id="status">Disconnected</span>
+  </div>
+  <div class="row">
+    <input id="guestName" type="text" placeholder="Guest name (e.g. Dr. Jane Doe)" style="flex:1;min-width:160px" />
+    <input id="interviewHeadline" type="text" placeholder="Broadcast headline" style="flex:2;min-width:200px" />
+    <select id="interviewRoom" aria-label="Target newsroom">
+      <option value="desk">Desk</option>
+      <option value="world">World</option>
+      <option value="technology">Technology</option>
+      <option value="markets">Markets</option>
+      <option value="security">Security</option>
+      <option value="planet">Planet</option>
+    </select>
+    <button id="publishBtn" class="publish" disabled>Publish to Channel</button>
   </div>
   <div id="log" aria-live="polite"></div>
 
@@ -193,6 +207,7 @@
       el('interruptBtn').disabled = true;
       el('disconnectBtn').disabled = true;
       el('resetBtn').disabled = true;
+      el('publishBtn').disabled = true;
       el('status').textContent = 'Disconnected';
     }
 
@@ -219,6 +234,7 @@
         el('interruptBtn').disabled = false;
         el('disconnectBtn').disabled = false;
         el('resetBtn').disabled = false;
+        el('publishBtn').disabled = false;
         el('status').textContent = `Live (${info.profile}) — mic active`;
       } catch (err) {
         stopAll();
@@ -236,8 +252,27 @@
       });
       addLog('meta', 'System', 'Story brief applied and conversation reset.');
     });
+    el('publishBtn').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/session/export', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            guestName: el('guestName').value.trim(),
+            headline: el('interviewHeadline').value.trim(),
+            room: el('interviewRoom').value,
+            brief: el('brief').value.trim(),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `Export failed (${res.status})`);
+        addLog('meta', 'Published', `Queued interview ${data.id} (${data.turns} turns) into producer inbox.`);
+      } catch (err) {
+        addLog('meta', 'Error', err.message);
+      }
+    });
     document.addEventListener('keydown', (e) => {
-      if (e.code === 'Space' && !el('interruptBtn').disabled && document.activeElement?.tagName !== 'TEXTAREA') {
+      if (e.code === 'Space' && !el('interruptBtn').disabled && !['TEXTAREA', 'INPUT', 'SELECT'].includes(document.activeElement?.tagName)) {
         e.preventDefault();
         void sendInterrupt();
       }

@@ -145,6 +145,7 @@ def run_preview(args) -> int:
             broadcast_mode=resolve_broadcast_mode(args),
             fetch_remote=getattr(args, "fetch_sources", True),
             animate_beats_limit=getattr(args, "animate_beats", 0),
+            anchor_desk=bool(getattr(args, "anchor_desk", True)),
         )
     except (WorkerError, MediaError, ValueError) as err:
         print(f"error: production failed: {err}", file=sys.stderr)
@@ -160,6 +161,11 @@ def run_preview(args) -> int:
 def run_air(args, config) -> int:
     from .air import AirService, ChannelState, serve_channel
     from .editions import fetch_editions, load_edition, write_source_documents
+    from .interviews import (
+        archive_interview_packet,
+        produce_interview_edition,
+        scan_interview_inbox,
+    )
     from .preview import load_bundle
     from .producer import produce_stories
     from .queue import EditionQueue
@@ -169,15 +175,22 @@ def run_air(args, config) -> int:
         print("error: supply --edition-file or --live", file=sys.stderr)
         return 1
 
+    output = Path(args.output_dir)
+    interview_inbox = (
+        Path(args.interview_inbox)
+        if getattr(args, "interview_inbox", None)
+        else (output / "interviews" / "inbox")
+    )
+    interview_processed = interview_inbox.parent / "processed"
+
     def source():
         editions = list(fixtures)
         if args.live:
             editions.extend(fetch_editions(config))
+        editions.extend(scan_interview_inbox(interview_inbox))
         if args.pulse:
             editions = [edition for edition in editions if edition.pulse == args.pulse]
         return editions
-
-    output = Path(args.output_dir)
     publisher = None
     if args.publish_url:
         if not args.publish_token_file:
@@ -220,6 +233,20 @@ def run_air(args, config) -> int:
         if (directory / "channel.json").is_file():
             bundle = load_bundle(directory)
             bundle["artifact_path"] = str(directory)
+        elif edition.raw.get("kind") == "interview":
+            bundle = produce_interview_edition(
+                edition,
+                directory,
+                languages,
+                timeout=args.timeout,
+                animate_beats_limit=getattr(args, "animate_beats", 0),
+                speech_workers=max(1, getattr(args, "speech_workers", 1)),
+                overlap_speech=bool(getattr(args, "overlap_speech", False)),
+                anchor_desk=bool(getattr(args, "anchor_desk", True)),
+            )
+            packet_dir = edition.raw.get("packet_dir")
+            if packet_dir:
+                archive_interview_packet(packet_dir, interview_processed)
         else:
             max_stories = getattr(args, "max_stories_per_edition", 0)
             selected_items = (
@@ -240,6 +267,7 @@ def run_air(args, config) -> int:
                 animate_beats_limit=getattr(args, "animate_beats", 0),
                 speech_workers=max(1, getattr(args, "speech_workers", 1)),
                 overlap_speech=bool(getattr(args, "overlap_speech", False)),
+                anchor_desk=bool(getattr(args, "anchor_desk", True)),
             )
             for item in selected_items:
                 urls = [item.url, *item.also]

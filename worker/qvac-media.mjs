@@ -126,15 +126,21 @@ async function releaseWorld() {
   }
 }
 
-async function ensureSpeech(language, sampleRate) {
-  if (speechModel?.language === language && speechModel.sampleRate === sampleRate) return speechModel.id;
+async function ensureSpeech(language, sampleRate, voice = 'F1') {
+  if (
+    speechModel?.language === language
+    && speechModel.sampleRate === sampleRate
+    && speechModel.voice === voice
+  ) {
+    return speechModel.id;
+  }
   await releaseSpeech();
   const id = await loadOnceMore({
     modelSrc: TTS_MULTILINGUAL_SUPERTONIC3_Q8_0,
     modelConfig: {
       ttsEngine: 'supertonic',
       language,
-      voice: 'F1',
+      voice,
       ttsSpeed: 1.0,
       ttsNumInferenceSteps: 5,
       // Speech carries nothing audible above 12 kHz; 24 kHz halves the files.
@@ -148,8 +154,8 @@ async function ensureSpeech(language, sampleRate) {
       }
     },
   }, 'speech');
-  speechModel = { id, language, sampleRate };
-  log(`speech model loaded for ${language}: ${id}`);
+  speechModel = { id, language, sampleRate, voice };
+  log(`speech model loaded for ${language} (${voice}): ${id}`);
   return id;
 }
 
@@ -161,8 +167,9 @@ async function speak(request) {
     throw new Error('speak requires an output path');
   }
   const language = request.language || 'en';
+  const voice = typeof request.voice === 'string' && request.voice.trim() ? request.voice.trim() : 'F1';
   const sampleRate = Number.isInteger(request.sampleRate) ? request.sampleRate : undefined;
-  const modelId = await ensureSpeech(language, sampleRate);
+  const modelId = await ensureSpeech(language, sampleRate, voice);
   const result = textToSpeech({
     modelId,
     text: request.text,

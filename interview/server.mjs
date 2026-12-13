@@ -60,6 +60,7 @@ export function createInterviewServer({
   token,
   session,
   clientHtmlPath = CLIENT_HTML_PATH,
+  inboxDir = null,
 }) {
   if (!token || String(token).length < 8) {
     throw new Error('interview server requires a non-empty Bearer token (>= 8 chars)');
@@ -176,6 +177,35 @@ export function createInterviewServer({
       return;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/session/export') {
+      if (!inboxDir) {
+        sendJson(res, 503, { error: 'interview inbox not configured (start server with --inbox-dir)' });
+        return;
+      }
+      try {
+        const raw = await readBody(req, 128 * 1024);
+        const body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+        const exported = session.exportPacket(inboxDir, {
+          headline: body.headline,
+          guestName: body.guestName,
+          guestTitle: body.guestTitle,
+          hostName: body.hostName,
+          room: body.room,
+          sourceUrl: body.sourceUrl,
+          brief: body.brief,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          id: exported.id,
+          path: exported.path,
+          turns: exported.turns,
+        });
+      } catch (error) {
+        sendJson(res, 400, { error: String(error?.message || error) });
+      }
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/session/metrics') {
       sendJson(res, 200, {
         profile: session.profileKey,
@@ -200,6 +230,7 @@ function parseCliArgs(argv) {
     brief: '',
     tokenFile: null,
     language: 'en',
+    inboxDir: 'output/air-robotics-full/interviews/inbox',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
@@ -212,6 +243,7 @@ function parseCliArgs(argv) {
     else if (flag === '--brief' && next) { args.brief = next; i += 1; }
     else if (flag === '--token-file' && next) { args.tokenFile = next; i += 1; }
     else if (flag === '--language' && next) { args.language = next; i += 1; }
+    else if (flag === '--inbox-dir' && next) { args.inboxDir = next; i += 1; }
   }
   return args;
 }
@@ -242,7 +274,7 @@ if (isMain) {
     language: args.language,
   });
   await session.start();
-  const server = createInterviewServer({ token, session });
+  const server = createInterviewServer({ token, session, inboxDir: args.inboxDir });
   server.listen(args.port, args.host, () => {
     console.log(`[interview] listening on http://${args.host}:${args.port} (model=${args.model})`);
   });

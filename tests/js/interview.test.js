@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import {
   ASR_PROFILES,
   InterviewSession,
   extractSpokenSentences,
   isMeaningfulTranscript,
+  resampleF32ToInt16Wav,
 } from '../../interview/session.mjs';
 import { createInterviewServer } from '../../interview/server.mjs';
 import { formatMarkdownReport, runModelBenchmark } from '../../interview/benchmark.mjs';
@@ -238,4 +242,69 @@ test('InterviewSession supports QVAC TranscribePsy 25-language European ASR prof
   await session.start({ openAsr: false });
   assert.equal(capturedAsr, 'transcribepsy-eu');
   await session.close();
+});
+
+test('interview server exports recorded guest + host WAVs atomically to producer inbox', async () => {
+  const inboxDir = mkdtempSync(join(tmpdir(), 'dap-interview-inbox-'));
+  const runtime = makeFakeRuntime();
+  const session = new InterviewSession({
+    brief: 'Rotterdam battery trial.',
+    profileKey: 'llama-3.2-1b',
+    runtime,
+  });
+  await session.start({ openAsr: false });
+
+  const token = 'interview-export-token-123';
+  const server = createInterviewServer({ token, session, inboxDir });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const auth = { Authorization: `Bearer ${token}` };
+
+  try {
+    const guestPcm = new Float32Array(4000).fill(0.2);
+    const wavCheck = resampleF32ToInt16Wav(Buffer.from(guestPcm.buffer));
+    assert.ok(wavCheck && wavCheck.length > 44);
+
+    const audioRes = await fetch(`${base}/api/session/audio`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/octet-stream' },
+      body: Buffer.from(guestPcm.buffer),
+    });
+    assert.equal(audioRes.status, 200);
+
+    const turnRes = await fetch(`${base}/api/session/text`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Thermal balancing held below two degrees.' }),
+    });
+    assert.equal(turnRes.status, 200);
+
+    const exportRes = await fetch(`${base}/api/session/export`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        guestName: 'Dr. Jane Doe',
+        headline: 'Rotterdam Battery Exclusive',
+        room: 'technology',
+      }),
+    });
+    assert.equal(exportRes.status, 200);
+    const exported = await exportRes.json();
+    assert.equal(exported.ok, true);
+    assert.equal(exported.turns, 2);
+    assert.ok(exported.id.startsWith('interview-'));
+
+    const manifestPath = join(exported.path, 'interview.json');
+    assert.ok(existsSync(manifestPath));
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    assert.equal(manifest.room, 'technology');
+    assert.equal(manifest.turns.length, 2);
+    assert.ok(existsSync(join(exported.path, manifest.turns[0].audio)));
+    assert.ok(existsSync(join(exported.path, manifest.turns[1].audio)));
+  } finally {
+    server.close();
+    await session.close();
+    rmSync(inboxDir, { recursive: true, force: true });
+  }
 });
