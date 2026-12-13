@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import threading
 from pathlib import Path
 from typing import Self
 
-from .worker import DEFAULT_TIMEOUT, WorkerError
+from .worker import DEFAULT_TIMEOUT, WorkerError, kill_process_group
 
 DEFAULT_MEDIA_WORKER = Path(__file__).resolve().parents[3] / "worker" / "qvac-media.mjs"
 
@@ -45,6 +46,7 @@ class QvacMediaWorker:
         self._timeout = timeout
         self._env = env
         self._proc: subprocess.Popen | None = None
+        self._own_group = False
         self._responses: dict[str, threading.Event] = {}
         self._lines: dict[str, str] = {}
         self._lock = threading.Lock()
@@ -60,6 +62,7 @@ class QvacMediaWorker:
         env = dict(os.environ)
         if self._env:
             env.update(self._env)
+        self._own_group = os.name == "posix"
         self._proc = subprocess.Popen(
             [self._node_binary, str(self._worker_path)],
             stdin=subprocess.PIPE,
@@ -68,6 +71,7 @@ class QvacMediaWorker:
             text=True,
             bufsize=1,
             env=env,
+            start_new_session=self._own_group,
         )
         # Each child gets its own waiter tables: a killed child's closing EOF
         # must never wipe or wake a request sent to its replacement.
@@ -82,6 +86,8 @@ class QvacMediaWorker:
 
     def close(self) -> None:
         proc, self._proc = self._proc, None
+        own_group = bool(getattr(self, "_own_group", False))
+        self._own_group = False
         if proc is None:
             return
         try:
@@ -92,8 +98,16 @@ class QvacMediaWorker:
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            kill_process_group(
+                proc, getattr(signal, "SIGKILL", signal.SIGTERM), own_group=own_group
+            )
             proc.wait(timeout=5)
+        # Reap any detached child sidecar (e.g. `bare`) still alive in the group.
+        if own_group:
+            kill_process_group(proc, signal.SIGTERM, own_group=True)
+            kill_process_group(
+                proc, getattr(signal, "SIGKILL", signal.SIGTERM), own_group=True
+            )
 
     def __enter__(self) -> Self:
         self.start()
@@ -211,17 +225,17 @@ class QvacMediaWorker:
                     lines[request_id] = ""
                     event.set()
 
-    @staticmethod
-    def _kill(proc: subprocess.Popen) -> None:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+    def _kill(self, proc: subprocess.Popen) -> None:
+        own_group = bool(getattr(self, "_own_group", False))
+        kill_process_group(proc, signal.SIGTERM, own_group=own_group)
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            kill_process_group(
+                proc, getattr(signal, "SIGKILL", signal.SIGTERM), own_group=own_group
+            )
             proc.wait(timeout=5)
+        if own_group:
+            kill_process_group(
+                proc, getattr(signal, "SIGKILL", signal.SIGTERM), own_group=True
+            )

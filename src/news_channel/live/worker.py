@@ -6,10 +6,28 @@ from __future__ import annotations
 import json
 import os
 import queue
+import signal
 import subprocess
 import threading
 from pathlib import Path
 from typing import Self
+
+
+def kill_process_group(proc: subprocess.Popen, sig: int, *, own_group: bool = False) -> None:
+    """Signal the worker's process group (reaping child `bare` sidecars) and proc."""
+    if os.name == "posix" and own_group:
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            pass
+    if proc.poll() is None:
+        try:
+            if sig == getattr(signal, "SIGKILL", None):
+                proc.kill()
+            else:
+                proc.terminate()
+        except OSError:
+            pass
 
 DEFAULT_WORKER = Path(__file__).resolve().parents[3] / "worker" / "qvac.mjs"
 DEFAULT_TIMEOUT = float(os.environ.get("NEWS_CHANNEL_WORKER_TIMEOUT", "600"))
@@ -40,6 +58,7 @@ class QvacWorker:
         self._timeout = timeout
         self._env = env
         self._proc: subprocess.Popen | None = None
+        self._own_group = False
         self._responses: queue.Queue = queue.Queue()
         self._reader: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -55,6 +74,7 @@ class QvacWorker:
         env = dict(os.environ)
         if self._env:
             env.update(self._env)
+        self._own_group = os.name == "posix"
         self._proc = subprocess.Popen(
             [self._node_binary, str(self._worker_path)],
             stdin=subprocess.PIPE,
@@ -63,6 +83,7 @@ class QvacWorker:
             text=True,
             bufsize=1,
             env=env,
+            start_new_session=self._own_group,
         )
         # Each child gets its own queue: a killed child's closing sentinel must
         # never be read as the reply to a request sent to its replacement.
@@ -74,6 +95,8 @@ class QvacWorker:
 
     def close(self) -> None:
         proc, self._proc = self._proc, None
+        own_group = bool(getattr(self, "_own_group", False))
+        self._own_group = False
         if proc is None:
             return
         try:
@@ -84,8 +107,16 @@ class QvacWorker:
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            kill_process_group(
+                proc, getattr(signal, "SIGKILL", signal.SIGTERM), own_group=own_group
+            )
             proc.wait(timeout=5)
+        # Reap any detached child sidecar (e.g. `bare`) still alive in the group.
+        if own_group:
+            kill_process_group(proc, signal.SIGTERM, own_group=True)
+            kill_process_group(
+                proc, getattr(signal, "SIGKILL", signal.SIGTERM), own_group=True
+            )
 
     def __enter__(self) -> Self:
         self.start()
@@ -156,17 +187,17 @@ class QvacWorker:
         finally:
             responses.put(None)  # sentinel: worker stdout closed
 
-    @staticmethod
-    def _kill(proc: subprocess.Popen) -> None:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+    def _kill(self, proc: subprocess.Popen) -> None:
+        own_group = bool(getattr(self, "_own_group", False))
+        kill_process_group(proc, signal.SIGTERM, own_group=own_group)
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            kill_process_group(
+                proc, getattr(signal, "SIGKILL", signal.SIGTERM), own_group=own_group
+            )
             proc.wait(timeout=5)
+        if own_group:
+            kill_process_group(
+                proc, getattr(signal, "SIGKILL", signal.SIGTERM), own_group=True
+            )

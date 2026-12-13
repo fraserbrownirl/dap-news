@@ -224,6 +224,10 @@ def test_http_listeners_hear_the_same_bytes_including_burst() -> None:
         assert "no-store" in head_a
         assert "200" in head_b
         # Both started from the one burst, not from a private encode.
+        while b"hello-burst" not in body_a:
+            body_a += first.recv(64)
+        while b"hello-burst" not in body_b:
+            body_b += second.recv(64)
         assert b"hello-burst" in body_a
         assert b"hello-burst" in body_b
         assert server.publish("en", b"-live") == 0
