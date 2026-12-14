@@ -387,6 +387,30 @@ nohup caffeinate -dims .venv/bin/news-channel air \
 - Never delete `output/air-robotics-full/` or start a second output directory against production.
 - Stop only the intended PID (`kill <PRODUCER_PID>`); never use broad `pkill`, and never restart merely because an edition is still generating.
 
+#### Linux GPU host rebuild (Vast / bare metal)
+
+All live media, rolling 24-hour wheel editions (30-day R2 retention), studio transitions (`keep/studio/`), and the permanent emergency replay (`keep/` + `recovery/emergency.json`) live on Cloudflare, so switching off or losing a GPU host never takes the channel offline. If a server is lost, provision any Ubuntu GPU host (recommended: 48 GB VRAM, ≥120 GB disk) and run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/fraserbrownirl/dap-news/main/deploy/setup_gpu_producer.sh | bash
+```
+
+Then copy your local gitignored token (mode `0600`) and start the single-instance supervisor (`deploy/run_dap_producer.sh`):
+
+```bash
+scp -P <PORT> data/dap_news_production_token root@<HOST>:/workspace/dap-news/data/dap_news_production_token
+ssh -p <PORT> root@<HOST> 'chmod 600 /workspace/dap-news/data/dap_news_production_token && setsid nohup /root/run_dap_producer.sh </dev/null >/dev/null 2>&1 &'
+```
+
+To upgrade the permanent `keep/` emergency replay to the currently airing (or a specific) edition before taking a producer offline for >30 days:
+
+```bash
+curl --fail --silent -X POST https://dap.news/api/emergency/refresh \
+  -H "Authorization: Bearer $(cat data/dap_news_production_token)" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
 #### Inspect queue and logs
 
 ```bash

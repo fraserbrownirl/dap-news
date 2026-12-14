@@ -431,20 +431,46 @@ export class ChannelCoordinator {
     });
   }
 
+  async editionMediaAvailable(edition) {
+    const timeline = edition?.channels?.[edition.default || 'en']
+      || edition?.channels?.en
+      || Object.values(edition?.channels || {})[0];
+    const audioUrl = timeline?.beats?.[0]?.audio;
+    if (!audioUrl) return false;
+    try {
+      const key = mediaKey(new URL(audioUrl).pathname);
+      const head = await this.env.MEDIA.head(key);
+      return Boolean(head && head.size > 0);
+    } catch {
+      return false;
+    }
+  }
+
+  async loadEmergency() {
+    let emergency = await this.ctx.storage.get('emergency');
+    if (!emergency) {
+      emergency = await this.readJSON('recovery/emergency.json');
+      if (emergency) await this.ctx.storage.put('emergency', emergency);
+    }
+    return emergency || null;
+  }
+
   async recoverState() {
     const recovered = await this.readJSON('recovery/state.json');
-    if (recovered?.current) {
+    if (recovered?.stats) await this.ctx.storage.put('stats', recovered.stats);
+    if (recovered?.current && await this.editionMediaAvailable(recovered.current)) {
       await this.ctx.storage.put('current', recovered.current);
       if (recovered.pending) await this.ctx.storage.put('pending', recovered.pending);
       if (Array.isArray(recovered.wheel)) await this.ctx.storage.put('wheel', recovered.wheel);
       if (recovered.wheelNext) await this.ctx.storage.put('wheelNext', recovered.wheelNext);
-      if (recovered.stats) await this.ctx.storage.put('stats', recovered.stats);
       return recovered;
     }
     const emergency = await this.readJSON('recovery/emergency.json');
     if (emergency) {
       const current = { ...emergency, started: Date.now(), replayCount: 1 };
+      await this.ctx.storage.put('emergency', emergency);
       await this.ctx.storage.put('current', current);
+      await this.ctx.storage.delete('wheelNext');
       return { current, pending: null };
     }
     return null;
@@ -462,6 +488,7 @@ export class ChannelCoordinator {
       do {
         const page = await this.env.MEDIA.list({ prefix: 'descriptors/', cursor, limit: 100 });
         for (const obj of page?.objects || []) {
+          if (String(obj.key || '').endsWith('-keep.json')) continue;
           const descriptor = await this.readJSON(obj.key);
           if (!descriptor?.generation || !descriptor?.channels) continue;
           const uploadedMs = obj.uploaded instanceof Date
@@ -491,7 +518,7 @@ export class ChannelCoordinator {
       const candidate = pickNextWheelEntry(workingWheel, current, now);
       if (!candidate) break;
       const descriptor = await this.readJSON(`descriptors/${candidate.generation}.json`);
-      if (!descriptor?.channels) {
+      if (!descriptor?.channels || !(await this.editionMediaAvailable(descriptor))) {
         workingWheel = workingWheel.filter((entry) => entry.generation !== candidate.generation);
         await this.ctx.storage.put('wheel', workingWheel);
         continue;
@@ -522,6 +549,91 @@ export class ChannelCoordinator {
     return null;
   }
 
+  async copyEditionToKeep(edition, { keepGeneration = null } = {}) {
+    const baseGeneration = String(edition.generation || '').replace(/-keep$/, '');
+    const items = new Map();
+    for (const timeline of Object.values(edition.channels)) {
+      for (const beat of timeline.beats) {
+        for (const field of ['audio', 'image', 'video']) {
+          const sourceUrl = beat[field];
+          if (!sourceUrl || items.has(sourceUrl)) continue;
+          const parsed = new URL(sourceUrl);
+          const sourceKey = mediaKey(parsed.pathname);
+          const targetKey = `keep/${baseGeneration}/${sourceKey.split('/').pop()}`;
+          items.set(sourceUrl, {
+            sourceUrl,
+            sourceKey,
+            targetKey,
+            targetUrl: `${parsed.origin}/media/${targetKey}`,
+            defaultContentType: 'application/octet-stream',
+          });
+        }
+      }
+    }
+    for (const field of ['sourceNotes', 'sourceSnapshot', 'editionDocument']) {
+      const sourceUrl = edition[field];
+      if (!sourceUrl || items.has(sourceUrl)) continue;
+      const parsed = new URL(sourceUrl);
+      const sourceKey = mediaKey(parsed.pathname);
+      const targetKey = `keep/${baseGeneration}/${sourceKey.split('/').pop()}`;
+      items.set(sourceUrl, {
+        sourceUrl,
+        sourceKey,
+        targetKey,
+        targetUrl: `${parsed.origin}/media/${targetKey}`,
+        defaultContentType: 'application/json',
+      });
+    }
+    const queue = Array.from(items.values());
+    const batchSize = 8;
+    for (let i = 0; i < queue.length; i += batchSize) {
+      await Promise.all(queue.slice(i, i + batchSize).map(async (item) => {
+        if (item.sourceKey === item.targetKey) {
+          const existing = await this.env.MEDIA.head(item.targetKey);
+          if (!existing) throw new Error(`emergency source missing: ${item.sourceKey}`);
+          return;
+        }
+        const source = await this.env.MEDIA.get(item.sourceKey);
+        if (!source) throw new Error(`emergency source missing: ${item.sourceKey}`);
+        await this.env.MEDIA.put(item.targetKey, source.body, {
+          httpMetadata: {
+            contentType: source.httpMetadata?.contentType || item.defaultContentType,
+            cacheControl: 'public, max-age=31536000, immutable',
+          },
+        });
+        const copied = await this.env.MEDIA.head(item.targetKey);
+        if (!copied || copied.size !== source.size) {
+          throw new Error(`emergency copy could not be verified: ${item.targetKey}`);
+        }
+      }));
+    }
+    const emergency = {
+      ...edition,
+      generation: keepGeneration || edition.generation,
+      channels: structuredClone(edition.channels),
+    };
+    for (const timeline of Object.values(emergency.channels)) {
+      for (const beat of timeline.beats) {
+        beat.audio = items.get(beat.audio)?.targetUrl || beat.audio;
+        beat.image = items.get(beat.image)?.targetUrl || beat.image;
+        if (beat.video) beat.video = items.get(beat.video)?.targetUrl || beat.video;
+      }
+    }
+    for (const field of ['sourceNotes', 'sourceSnapshot', 'editionDocument']) {
+      if (emergency[field]) emergency[field] = items.get(emergency[field])?.targetUrl || emergency[field];
+    }
+    delete emergency.available;
+    delete emergency.transitionStart;
+    delete emergency.narrationStart;
+    delete emergency.transition;
+    if (keepGeneration) {
+      await this.writeJSON(`descriptors/${keepGeneration}.json`, emergency);
+    }
+    await this.writeJSON('recovery/emergency.json', emergency);
+    await this.ctx.storage.put('emergency', emergency);
+    return { emergency, copied: queue.length };
+  }
+
   async ensureEmergency(edition) {
     let emergency = await this.ctx.storage.get('emergency');
     if (!emergency) emergency = await this.readJSON('recovery/emergency.json');
@@ -529,63 +641,7 @@ export class ChannelCoordinator {
       await this.ctx.storage.put('emergency', emergency);
       return;
     }
-    const replacements = new Map();
-    for (const timeline of Object.values(edition.channels)) {
-      for (const beat of timeline.beats) {
-        for (const field of ['audio', 'image', 'video']) {
-          const sourceUrl = beat[field];
-          if (!sourceUrl || replacements.has(sourceUrl)) continue;
-          const sourceKey = mediaKey(new URL(sourceUrl).pathname);
-          const source = await this.env.MEDIA.get(sourceKey);
-          if (!source) throw new Error(`emergency source missing: ${sourceKey}`);
-          const targetKey = `keep/${edition.generation}/${sourceKey.split('/').pop()}`;
-          await this.env.MEDIA.put(targetKey, source.body, {
-            httpMetadata: {
-              contentType: source.httpMetadata?.contentType || 'application/octet-stream',
-              cacheControl: 'public, max-age=31536000, immutable',
-            },
-          });
-          const copied = await this.env.MEDIA.head(targetKey);
-          if (!copied || copied.size !== source.size) {
-            throw new Error(`emergency copy could not be verified: ${targetKey}`);
-          }
-          replacements.set(sourceUrl, `${new URL(sourceUrl).origin}/media/${targetKey}`);
-        }
-      }
-    }
-    for (const field of ['sourceNotes', 'sourceSnapshot', 'editionDocument']) {
-      const sourceUrl = edition[field];
-      if (!sourceUrl) continue;
-      const sourceKey = mediaKey(new URL(sourceUrl).pathname);
-      const source = await this.env.MEDIA.get(sourceKey);
-      if (!source) throw new Error(`emergency source missing: ${sourceKey}`);
-      const targetKey = `keep/${edition.generation}/${sourceKey.split('/').pop()}`;
-      await this.env.MEDIA.put(targetKey, source.body, {
-        httpMetadata: {
-          contentType: source.httpMetadata?.contentType || 'application/json',
-          cacheControl: 'public, max-age=31536000, immutable',
-        },
-      });
-      const copied = await this.env.MEDIA.head(targetKey);
-      if (!copied || copied.size !== source.size) {
-        throw new Error(`emergency copy could not be verified: ${targetKey}`);
-      }
-      replacements.set(sourceUrl, `${new URL(sourceUrl).origin}/media/${targetKey}`);
-    }
-    emergency = { ...edition, channels: structuredClone(edition.channels) };
-    for (const timeline of Object.values(emergency.channels)) {
-      for (const beat of timeline.beats) {
-        beat.audio = replacements.get(beat.audio);
-        beat.image = replacements.get(beat.image);
-        if (beat.video) beat.video = replacements.get(beat.video);
-      }
-    }
-    for (const field of ['sourceNotes', 'sourceSnapshot', 'editionDocument']) {
-      if (emergency[field]) emergency[field] = replacements.get(emergency[field]);
-    }
-    delete emergency.available;
-    await this.writeJSON('recovery/emergency.json', emergency);
-    await this.ctx.storage.put('emergency', emergency);
+    await this.copyEditionToKeep(edition);
   }
 
   async fetch(request) {
@@ -601,6 +657,45 @@ export class ChannelCoordinator {
       this.studioManifest = manifest;
       this.studioManifestLoaded = true;
       return json({ ok: true, version: manifest?.version || null });
+    }
+    if (url.pathname === '/emergency/refresh' && request.method === 'POST') {
+      if (!authorized(request, this.env)) return json({ error: 'unauthorized' }, 401);
+      let body = {};
+      try {
+        const raw = await request.text();
+        if (raw.trim()) body = JSON.parse(raw);
+      } catch {
+        return json({ error: 'invalid JSON' }, 400);
+      }
+      let target = null;
+      if (body.generation) {
+        if (!/^[a-zA-Z0-9-]{1,80}$/.test(body.generation)) {
+          return json({ error: 'invalid generation' }, 400);
+        }
+        const descriptor = await this.readJSON(`descriptors/${body.generation}.json`);
+        if (!descriptor?.channels) return json({ error: 'descriptor not found' }, 404);
+        target = editionFrom(descriptor);
+      } else {
+        const { current } = await this.advance();
+        if (!current) return json({ error: 'no current edition to promote' }, 404);
+        target = current;
+      }
+      const base = String(target.generation).replace(/-keep$/, '').slice(0, 74);
+      const keepGeneration = `${base}-keep`;
+      try {
+        const { emergency, copied } = await this.copyEditionToKeep(target, { keepGeneration });
+        return json({
+          ok: true,
+          generation: emergency.generation,
+          sourceGeneration: target.generation,
+          pulse: emergency.pulse || null,
+          room: emergency.room || null,
+          languages: Object.keys(emergency.channels || {}),
+          copied,
+        });
+      } catch (error) {
+        return json({ error: error.message || 'emergency refresh failed' }, 500);
+      }
     }
     if (url.pathname === '/publish' && request.method === 'POST') {
       if (!authorized(request, this.env)) return json({ error: 'unauthorized' }, 401);
@@ -730,7 +825,7 @@ export class ChannelCoordinator {
       changed = true;
     } else if (!pending && wheelNext && now >= wheelNext.available) {
       const descriptor = await this.readJSON(`descriptors/${wheelNext.generation}.json`);
-      if (descriptor?.channels) {
+      if (descriptor?.channels && await this.editionMediaAvailable(descriptor)) {
         current = { ...editionFrom(descriptor), started: now, replayCount: 1 };
         await this.ctx.storage.put('current', current);
         wheelNext = await this.planWheelNext(current, wheel, now);
@@ -739,6 +834,13 @@ export class ChannelCoordinator {
         wheel = wheel.filter((entry) => entry.generation !== wheelNext.generation);
         await this.ctx.storage.put('wheel', wheel);
         wheelNext = await this.planWheelNext(current, wheel, now);
+        if (!wheelNext && !(await this.editionMediaAvailable(current))) {
+          const emergency = await this.loadEmergency();
+          if (emergency) {
+            current = { ...emergency, started: now, replayCount: 1 };
+            await this.ctx.storage.put('current', current);
+          }
+        }
         changed = true;
       }
     } else {
@@ -751,14 +853,26 @@ export class ChannelCoordinator {
       const duration = editionDuration(current.channels) * 1000;
       const elapsed = now - current.started;
       if (!inTransition && elapsed >= duration) {
-        const cycles = Math.floor(elapsed / duration);
-        current.started += cycles * duration;
-        current.replayCount += cycles;
-        await this.ctx.storage.put('current', current);
-        if (!pending && !wheelNext && wheel.length >= 2) {
-          wheelNext = await this.planWheelNext(current, wheel, now);
+        if (!(await this.editionMediaAvailable(current))) {
+          const emergency = await this.loadEmergency();
+          if (emergency) {
+            current = { ...emergency, started: now, replayCount: 1 };
+            wheelNext = null;
+            await this.ctx.storage.delete('wheelNext');
+            await this.ctx.storage.put('current', current);
+            changed = true;
+          }
         }
-        changed = true;
+        if (!changed) {
+          const cycles = Math.floor(elapsed / duration);
+          current.started += cycles * duration;
+          current.replayCount += cycles;
+          await this.ctx.storage.put('current', current);
+          if (!pending && !wheelNext && wheel.length >= 2) {
+            wheelNext = await this.planWheelNext(current, wheel, now);
+          }
+          changed = true;
+        }
       }
     }
     if (changed) await this.persistState();
@@ -862,6 +976,18 @@ export default {
           'Content-Type': 'application/json',
           Authorization: request.headers.get('Authorization') || '',
           'X-Channel-Origin': url.origin,
+        },
+        body: request.body,
+      });
+    }
+    if (url.pathname === '/api/emergency/refresh' && request.method === 'POST') {
+      if (!authorized(request, env)) return json({ error: 'unauthorized' }, 401);
+      const id = env.CHANNEL.idFromName('primary');
+      return env.CHANNEL.get(id).fetch('https://coordinator/emergency/refresh', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: request.headers.get('Authorization') || '',
         },
         body: request.body,
       });

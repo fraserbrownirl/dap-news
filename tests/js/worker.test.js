@@ -689,3 +689,84 @@ test('rolling 24-hour newsroom wheel rotates across aired editions and yields to
     Date.now = origNow;
   }
 });
+
+test('emergency refresh promotes a fresh keep copy and 30-day expiry fails over cleanly', async () => {
+  const bucket = new FakeR2();
+  seedEdition(bucket, 'old-1');
+  seedEdition(bucket, 'fresh-2');
+  bucket.seed('editions/fresh-2/beat-0.mp4', 'video-bytes', 'video/mp4');
+  const ctx = context();
+  const coordinator = new ChannelCoordinator(ctx, coordinatorEnv(bucket));
+  const outerEnv = {
+    MEDIA: bucket,
+    PUBLISH_TOKEN: TEST_TOKEN,
+    SITE_ORIGIN: 'https://channel.test',
+    CHANNEL: {
+      idFromName: () => 'primary',
+      get: () => ({ fetch: (url, init) => coordinator.fetch(new Request(url, init?.body ? { ...init, duplex: 'half' } : init)) }),
+    },
+  };
+
+  const origNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  Date.now = () => fakeNow;
+  try {
+    const ed1 = { ...descriptor('old-1', '2026-12-08T05:00:00Z'), room: 'desk', pulse: 'top-20' };
+    ed1.channels.en.duration = 60;
+    assert.equal((await coordinator.fetch(publishRequest(ed1))).status, 200);
+
+    const ed2 = { ...descriptor('fresh-2', '2026-12-14T05:00:00Z'), room: 'technology', pulse: 'ai-community' };
+    ed2.channels.en.duration = 60;
+    ed2.channels.en.beats[0].video = 'https://channel.test/media/editions/fresh-2/beat-0.mp4';
+    assert.equal((await coordinator.fetch(publishRequest(ed2))).status, 200);
+    fakeNow += 60 * 1000;
+    await coordinator.alarm();
+
+    // Unauthenticated refresh is rejected.
+    const unauth = await worker.fetch(new Request('https://channel.test/api/emergency/refresh', { method: 'POST' }), outerEnv);
+    assert.equal(unauth.status, 401);
+
+    // Authenticated refresh promotes fresh-2 into permanent keep/ with its own -keep descriptor.
+    const refresh = await worker.fetch(new Request('https://channel.test/api/emergency/refresh', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ generation: 'fresh-2' }),
+    }), outerEnv);
+    assert.equal(refresh.status, 200);
+    const refreshed = await refresh.json();
+    assert.equal(refreshed.generation, 'fresh-2-keep');
+    assert.equal(refreshed.sourceGeneration, 'fresh-2');
+
+    // Simulate 30-day R2 lifecycle expiry deleting all ordinary editions/ objects while descriptors/ & keep/ remain.
+    for (const key of Array.from(bucket.objects.keys())) {
+      if (key.startsWith('editions/')) bucket.objects.delete(key);
+    }
+
+    // When current finishes its cycle and all editions/ media are expired, coordinator fails over to fresh-2-keep.
+    fakeNow += 60 * 1000;
+    await coordinator.alarm();
+    const afterExpiry = await (await coordinator.fetch(new Request('https://coordinator/channel?view=status'))).json();
+    assert.equal(afterExpiry.generation, 'fresh-2-keep');
+    assert.equal(afterExpiry.replay, true);
+    assert.equal(afterExpiry.next, null);
+    assert.equal(afterExpiry.stats.editions, 2);
+
+    // Viewers fetching /api/channel?generation=fresh-2-keep get permanent /media/keep/ URLs from R2.
+    const descResp = await worker.fetch(new Request('https://channel.test/api/channel?generation=fresh-2-keep'), outerEnv);
+    assert.equal(descResp.status, 200);
+    const desc = await descResp.json();
+    assert.equal(desc.channels.en.beats[0].audio, 'https://channel.test/media/keep/fresh-2/channel-en.wav');
+    assert.equal(desc.channels.en.beats[0].video, 'https://channel.test/media/keep/fresh-2/beat-0.mp4');
+
+    // Cold recovery when state.json points to an expired edition also falls back to fresh-2-keep and preserves stats.
+    const state = JSON.parse(await (await bucket.get('recovery/state.json')).text());
+    state.current = { ...ed2, started: fakeNow, replayCount: 1 };
+    bucket.seed('recovery/state.json', JSON.stringify(state), 'application/json');
+    const cold = new ChannelCoordinator(context(), coordinatorEnv(bucket));
+    const coldStatus = await (await cold.fetch(new Request('https://coordinator/channel?view=status'))).json();
+    assert.equal(coldStatus.generation, 'fresh-2-keep');
+    assert.equal(coldStatus.stats.editions, 2);
+  } finally {
+    Date.now = origNow;
+  }
+});
