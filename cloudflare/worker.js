@@ -549,7 +549,7 @@ export class ChannelCoordinator {
     return null;
   }
 
-  async copyEditionToKeep(edition, { keepGeneration = null } = {}) {
+  async copyEditionToKeep(edition, { keepGeneration = null, maxCopies = Infinity } = {}) {
     const baseGeneration = String(edition.generation || '').replace(/-keep$/, '');
     const items = new Map();
     for (const timeline of Object.values(edition.channels)) {
@@ -585,14 +585,27 @@ export class ChannelCoordinator {
       });
     }
     const queue = Array.from(items.values());
-    const batchSize = 8;
-    for (let i = 0; i < queue.length; i += batchSize) {
-      await Promise.all(queue.slice(i, i + batchSize).map(async (item) => {
+    const pending = [];
+    for (let i = 0; i < queue.length; i += 8) {
+      await Promise.all(queue.slice(i, i + 8).map(async (item) => {
         if (item.sourceKey === item.targetKey) {
           const existing = await this.env.MEDIA.head(item.targetKey);
           if (!existing) throw new Error(`emergency source missing: ${item.sourceKey}`);
           return;
         }
+        const [existing, srcHead] = await Promise.all([
+          this.env.MEDIA.head(item.targetKey),
+          this.env.MEDIA.head(item.sourceKey),
+        ]);
+        if (!srcHead) throw new Error(`emergency source missing: ${item.sourceKey}`);
+        if (existing && existing.size === srcHead.size) return;
+        pending.push(item);
+      }));
+    }
+    const toCopy = Number.isFinite(maxCopies) ? pending.slice(0, maxCopies) : pending;
+    const batchSize = 2;
+    for (let i = 0; i < toCopy.length; i += batchSize) {
+      await Promise.all(toCopy.slice(i, i + batchSize).map(async (item) => {
         const source = await this.env.MEDIA.get(item.sourceKey);
         if (!source) throw new Error(`emergency source missing: ${item.sourceKey}`);
         await this.env.MEDIA.put(item.targetKey, source.body, {
@@ -606,6 +619,16 @@ export class ChannelCoordinator {
           throw new Error(`emergency copy could not be verified: ${item.targetKey}`);
         }
       }));
+    }
+    const remaining = pending.length - toCopy.length;
+    if (remaining > 0) {
+      return {
+        complete: false,
+        copied: toCopy.length,
+        remaining,
+        total: queue.length,
+        emergency: null,
+      };
     }
     const emergency = {
       ...edition,
@@ -631,7 +654,7 @@ export class ChannelCoordinator {
     }
     await this.writeJSON('recovery/emergency.json', emergency);
     await this.ctx.storage.put('emergency', emergency);
-    return { emergency, copied: queue.length };
+    return { complete: true, emergency, copied: toCopy.length, remaining: 0, total: queue.length };
   }
 
   async ensureEmergency(edition) {
@@ -682,16 +705,32 @@ export class ChannelCoordinator {
       }
       const base = String(target.generation).replace(/-keep$/, '').slice(0, 74);
       const keepGeneration = `${base}-keep`;
+      const maxCopies = Math.max(1, Math.min(40, Number(body.batchSize) || 25));
       try {
-        const { emergency, copied } = await this.copyEditionToKeep(target, { keepGeneration });
+        const result = await this.copyEditionToKeep(target, { keepGeneration, maxCopies });
+        if (!result.complete) {
+          return json({
+            ok: true,
+            complete: false,
+            generation: keepGeneration,
+            sourceGeneration: target.generation,
+            copied: result.copied,
+            remaining: result.remaining,
+            total: result.total,
+          });
+        }
+        const { emergency } = result;
         return json({
           ok: true,
+          complete: true,
           generation: emergency.generation,
           sourceGeneration: target.generation,
           pulse: emergency.pulse || null,
           room: emergency.room || null,
           languages: Object.keys(emergency.channels || {}),
-          copied,
+          copied: result.copied,
+          remaining: 0,
+          total: result.total,
         });
       } catch (error) {
         return json({ error: error.message || 'emergency refresh failed' }, 500);

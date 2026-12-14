@@ -726,14 +726,26 @@ test('emergency refresh promotes a fresh keep copy and 30-day expiry fails over 
     const unauth = await worker.fetch(new Request('https://channel.test/api/emergency/refresh', { method: 'POST' }), outerEnv);
     assert.equal(unauth.status, 401);
 
-    // Authenticated refresh promotes fresh-2 into permanent keep/ with its own -keep descriptor.
+    // Authenticated refresh promotes fresh-2 into permanent keep/ in resumable batches.
+    const refreshPart = await worker.fetch(new Request('https://channel.test/api/emergency/refresh', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ generation: 'fresh-2', batchSize: 2 }),
+    }), outerEnv);
+    assert.equal(refreshPart.status, 200);
+    const part = await refreshPart.json();
+    assert.equal(part.complete, false);
+    assert.equal(part.copied, 2);
+    assert.equal(part.remaining, 2);
+
     const refresh = await worker.fetch(new Request('https://channel.test/api/emergency/refresh', {
       method: 'POST',
       headers: { Authorization: `Bearer ${TEST_TOKEN}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ generation: 'fresh-2' }),
+      body: JSON.stringify({ generation: 'fresh-2', batchSize: 2 }),
     }), outerEnv);
     assert.equal(refresh.status, 200);
     const refreshed = await refresh.json();
+    assert.equal(refreshed.complete, true);
     assert.equal(refreshed.generation, 'fresh-2-keep');
     assert.equal(refreshed.sourceGeneration, 'fresh-2');
 
