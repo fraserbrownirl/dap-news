@@ -571,7 +571,7 @@ def animate_beats(
         temp_png: Path | None = None
         try:
             init_image = still
-            if still.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
+            if engine == "ltx" or still.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
                 temp_png = assets_dir / f"{beat.id}-{key}.init.png"
                 init_image = decode_still_to_png(still, temp_png, width, height)
             req = {

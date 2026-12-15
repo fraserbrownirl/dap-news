@@ -734,6 +734,10 @@ def test_flux3_and_ltx_profiles_and_selective_cadence(tmp_path, monkeypatch):
             return {"result": {"path": str(out)}}
 
     monkeypatch.setattr(
+        "news_channel.live.broadcast.decode_still_to_png",
+        lambda src, dst, w, h: (dst.write_bytes(b"fake-resized-png"), dst)[1],
+    )
+    monkeypatch.setattr(
         "news_channel.live.broadcast.encode_h264_mp4",
         lambda src, dst: (dst.write_bytes(b"fake-mp4"), dst)[1],
     )

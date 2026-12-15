@@ -355,7 +355,7 @@ async function animate(request) {
   const engine = request.engine || process.env.QVAC_VIDEO_ENGINE || 'wan';
   if (engine === 'world') {
     const framesDir = `${request.output}.frames`;
-    const tape = Array.isArray(request.tape) && request.tape.length ? request.tape : [['W'], []];
+    const tape = Array.isArray(request.tape) && request.tape.length ? request.tape : [['W'], ['W'], []];
     const walked = await worldWalk({
       image: request.image,
       prompt: `| cinematic | ${request.prompt}`,
