@@ -10,7 +10,12 @@ import {
   diffusion,
   FLUX_2_KLEIN_4B_Q4_0,
   FLUX_2_KLEIN_4B_VAE,
+  GEMMA_3_12B_Q4_K_XL,
   loadModel,
+  LTX_2_3_22B_DISTILLED_EMBEDDINGS_CONNECTORS,
+  LTX_2_3_22B_Q5_K_M,
+  LTX_2_3_AUDIO_VAE,
+  LTX_2_3_VIDEO_VAE,
   QWEN3_4B_Q4_K_M,
   textToSpeech,
   TTS_MULTILINGUAL_SUPERTONIC3_Q8_0,
@@ -22,6 +27,10 @@ import {
   worldCreateScene,
   worldStep,
 } from '@qvac/sdk';
+
+const HF = 'https://huggingface.co';
+const FLUX_3_KLEIN_Q8_0 = `${HF}/leejet/flux-3-image-klein-GGUF/resolve/1c2ad2f9b9247ccca6506a23bdb033fdb0873321/flux3-image-klein-Q8_0.gguf`;
+const QWEN3_VL_4B_Q4_K_M = `${HF}/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/1cd86afb9a95c410a6038ab3b40d8b578c892266/Qwen3VL-4B-Instruct-Q4_K_M.gguf`;
 
 function createWavHeader(dataLength, sampleRate) {
   const header = Buffer.alloc(44);
@@ -194,27 +203,51 @@ async function speak(request) {
   };
 }
 
-async function ensureImage() {
-  if (imageModel) return imageModel.id;
-  const id = await loadOnceMore({
-    modelSrc: FLUX_2_KLEIN_4B_Q4_0,
-    modelType: 'sdcpp-generation',
-    modelConfig: {
-      device: 'gpu',
-      threads: 4,
-      llmModelSrc: QWEN3_4B_Q4_K_M,
-      vaeModelSrc: FLUX_2_KLEIN_4B_VAE,
-    },
-    onProgress: (progress) => {
-      const percentage = Math.floor(progress.percentage ?? 0);
-      if (percentage < 100 && percentage > imageProgress) {
-        imageProgress = percentage;
-        log(`image download ${percentage}%`);
-      }
-    },
-  }, 'image');
-  imageModel = { id };
-  log(`image model loaded: ${id}`);
+async function ensureImage(engine = process.env.QVAC_IMAGE_ENGINE || 'flux2') {
+  if (imageModel?.engine === engine) return imageModel.id;
+  await releaseImage();
+  const isFlux3 = engine === 'flux3';
+  const id = await loadOnceMore(
+    isFlux3
+      ? {
+          modelSrc: process.env.QVAC_FLUX3_MODEL || FLUX_3_KLEIN_Q8_0,
+          modelType: 'sdcpp-generation',
+          modelConfig: {
+            device: 'gpu',
+            threads: 4,
+            llmModelSrc: process.env.QVAC_FLUX3_LLM || QWEN3_VL_4B_Q4_K_M,
+            vaeModelSrc: FLUX_2_KLEIN_4B_VAE,
+            flashAttention: true,
+          },
+          onProgress: (progress) => {
+            const percentage = Math.floor(progress.percentage ?? 0);
+            if (percentage < 100 && percentage > imageProgress) {
+              imageProgress = percentage;
+              log(`image (flux3) download ${percentage}%`);
+            }
+          },
+        }
+      : {
+          modelSrc: FLUX_2_KLEIN_4B_Q4_0,
+          modelType: 'sdcpp-generation',
+          modelConfig: {
+            device: 'gpu',
+            threads: 4,
+            llmModelSrc: QWEN3_4B_Q4_K_M,
+            vaeModelSrc: FLUX_2_KLEIN_4B_VAE,
+          },
+          onProgress: (progress) => {
+            const percentage = Math.floor(progress.percentage ?? 0);
+            if (percentage < 100 && percentage > imageProgress) {
+              imageProgress = percentage;
+              log(`image download ${percentage}%`);
+            }
+          },
+        },
+    'image',
+  );
+  imageModel = { id, engine };
+  log(`image model loaded (${engine}): ${id}`);
   return id;
 }
 
@@ -225,55 +258,87 @@ async function plate(request) {
   if (typeof request.output !== 'string' || !request.output.trim()) {
     throw new Error('plate requires an output path');
   }
-  const modelId = await ensureImage();
-  const result = diffusion({
+  const engine = request.engine || process.env.QVAC_IMAGE_ENGINE || 'flux2';
+  const isFlux3 = engine === 'flux3';
+  const modelId = await ensureImage(engine);
+  const options = {
     modelId,
     prompt: request.prompt,
-    width: request.width || 768,
-    height: request.height || 768,
-    steps: request.steps || 4,
-    guidance: 3.5,
+    width: request.width || (isFlux3 ? 1024 : 768),
+    height: request.height || (isFlux3 ? 1024 : 768),
+    steps: request.steps || (isFlux3 ? 16 : 4),
     cfgScale: 1,
     seed: Number.isFinite(request.seed) ? request.seed : 42,
-  });
+    ...(isFlux3 ? { samplingMethod: 'euler' } : { guidance: 3.5 }),
+  };
+  const result = diffusion(options);
   const outputs = await result.outputs;
   if (!outputs?.length || !outputs[0]?.length) throw new Error('diffusion returned no image');
   writeAtomically(request.output, outputs[0]);
-  log(`wrote ${request.output}`);
-  return { path: request.output, profile: 'flux_2_klein_4b' };
+  log(`wrote ${request.output} (${engine})`);
+  return { path: request.output, profile: isFlux3 ? 'flux_3_klein' : 'flux_2_klein_4b' };
 }
 
-async function ensureVideo() {
-  if (videoModel) return videoModel.id;
+async function ensureVideo(engine = 'wan') {
+  if (videoModel?.engine === engine) return videoModel.id;
   await releaseSpeech();
   await releaseImage();
   await releaseWorld();
+  await releaseVideo();
   const offload = process.env.QVAC_VIDEO_OFFLOAD === '1';
-  const id = await loadOnceMore({
-    modelSrc: WAN2_1_I2V_14B_480P_Q4_K_M,
-    modelType: 'sdcpp-generation',
-    modelConfig: {
-      mode: 'video',
-      device: 'gpu',
-      threads: 4,
-      t5XxlModelSrc: UMT5_XXL_ENC_Q8_0,
-      vaeModelSrc: WAN_2_1_COMFYUI_REPACKAGED_VAE,
-      clipVisionModelSrc: CLIP_VISION_H,
-      diffusionFlashAttention: true,
-      offloadToCpu: offload,
-      ...(offload ? { paramsBackend: 'vae=cpu' } : {}),
-      vaeTiling: true,
-    },
-    onProgress: (progress) => {
-      const percentage = Math.floor(progress.percentage ?? 0);
-      if (percentage < 100 && percentage > videoProgress) {
-        videoProgress = percentage;
-        log(`video download ${percentage}%`);
-      }
-    },
-  }, 'video');
-  videoModel = { id };
-  log(`video model loaded: ${id}`);
+  const isLtx = engine === 'ltx';
+  const id = await loadOnceMore(
+    isLtx
+      ? {
+          modelSrc: process.env.QVAC_LTX_MODEL || LTX_2_3_22B_Q5_K_M,
+          modelType: 'sdcpp-generation',
+          modelConfig: {
+            mode: 'video',
+            device: 'gpu',
+            threads: 4,
+            llmModelSrc: process.env.QVAC_LTX_LLM || GEMMA_3_12B_Q4_K_XL,
+            vaeModelSrc: LTX_2_3_VIDEO_VAE,
+            audioVaeModelSrc: LTX_2_3_AUDIO_VAE,
+            embeddingsConnectorsModelSrc: LTX_2_3_22B_DISTILLED_EMBEDDINGS_CONNECTORS,
+            diffusionFlashAttention: true,
+            offloadToCpu: offload,
+            vaeTiling: true,
+          },
+          onProgress: (progress) => {
+            const percentage = Math.floor(progress.percentage ?? 0);
+            if (percentage < 100 && percentage > videoProgress) {
+              videoProgress = percentage;
+              log(`video (ltx) download ${percentage}%`);
+            }
+          },
+        }
+      : {
+          modelSrc: WAN2_1_I2V_14B_480P_Q4_K_M,
+          modelType: 'sdcpp-generation',
+          modelConfig: {
+            mode: 'video',
+            device: 'gpu',
+            threads: 4,
+            t5XxlModelSrc: UMT5_XXL_ENC_Q8_0,
+            vaeModelSrc: WAN_2_1_COMFYUI_REPACKAGED_VAE,
+            clipVisionModelSrc: CLIP_VISION_H,
+            diffusionFlashAttention: true,
+            offloadToCpu: offload,
+            ...(offload ? { paramsBackend: 'vae=cpu' } : {}),
+            vaeTiling: true,
+          },
+          onProgress: (progress) => {
+            const percentage = Math.floor(progress.percentage ?? 0);
+            if (percentage < 100 && percentage > videoProgress) {
+              videoProgress = percentage;
+              log(`video download ${percentage}%`);
+            }
+          },
+        },
+    'video',
+  );
+  videoModel = { id, engine };
+  log(`video model loaded (${engine}): ${id}`);
   return id;
 }
 
@@ -308,40 +373,46 @@ async function animate(request) {
       profile: 'abot_world_0_5b',
     };
   }
-  const modelId = await ensureVideo();
+  const isLtx = engine === 'ltx';
+  const modelId = await ensureVideo(engine);
   const initImage = new Uint8Array(readFileSync(request.image));
-  const frames = Number.isInteger(request.frames) ? request.frames : 49;
-  const fps = Number.isInteger(request.fps) ? request.fps : 16;
-  const width = Number.isInteger(request.width) ? request.width : 832;
-  const height = Number.isInteger(request.height) ? request.height : 480;
-  const steps = Number.isInteger(request.steps) ? request.steps : 20;
+  const frames = Number.isInteger(request.frames) ? request.frames : (isLtx ? 145 : 49);
+  const fps = Number.isInteger(request.fps) ? request.fps : (isLtx ? 24 : 16);
+  const width = Number.isInteger(request.width) ? request.width : (isLtx ? 512 : 832);
+  const height = Number.isInteger(request.height) ? request.height : (isLtx ? 512 : 480);
+  const steps = Number.isInteger(request.steps) ? request.steps : (isLtx ? 8 : 20);
   const run = video({
     modelId,
     mode: 'img2vid',
     prompt: request.prompt,
     initImage,
-    negativePrompt: 'blurry, distorted, low quality, jittery, text, captions, watermark',
+    negativePrompt: 'blurry, distorted, low quality, jittery, text, captions, watermark, static, frozen',
     width,
     height,
     videoFrames: frames,
     fps,
     steps,
     strength: 0.85,
-    flowShift: 3.0,
-    cfgScale: 6.0,
+    ...(isLtx
+      ? { cfgScale: 1.0, temporalTiling: true }
+      : { flowShift: 3.0, cfgScale: 6.0, vaeTiling: true }),
     seed: Number.isFinite(request.seed) ? request.seed : 42,
-    vaeTiling: true,
   });
   if (run.progressStream) {
     for await (const { step, totalSteps } of run.progressStream) {
-      log(`video step ${step}/${totalSteps}`);
+      log(`video (${engine}) step ${step}/${totalSteps}`);
     }
   }
   const outputs = await run.outputs;
-  if (!outputs?.length || !outputs[0]?.length) throw new Error('video generation returned no output');
+  if (!outputs?.length || !outputs[0]?.length) throw new Error('video returned no output');
   writeAtomically(request.output, outputs[0]);
-  log(`wrote ${request.output} (${frames} frames @ ${fps} fps)`);
-  return { path: request.output, profile: 'wan_2_1_i2v_14b', frames, fps };
+  log(`wrote ${request.output} (${engine})`);
+  return {
+    path: request.output,
+    frames,
+    fps,
+    profile: isLtx ? 'ltx_2_3_22b' : 'wan_2_1_i2v_14b',
+  };
 }
 
 async function ensureWorld(seed = 42) {

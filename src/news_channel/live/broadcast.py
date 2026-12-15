@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -27,6 +28,55 @@ VIDEO_HEIGHT = 480
 VIDEO_FRAMES = 49
 VIDEO_FPS = 16
 VIDEO_STEPS = 20
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if raw.isdigit():
+        val = int(raw)
+        if val > 0:
+            return val
+    return default
+
+
+def image_profile() -> tuple[str, int, int]:
+    """Return (engine, size, steps) based on QVAC_IMAGE_ENGINE (flux2|flux3)."""
+    engine = os.environ.get("QVAC_IMAGE_ENGINE", "flux2").strip().lower() or "flux2"
+    if engine == "flux3":
+        return (
+            "flux3",
+            _env_int("QVAC_IMAGE_SIZE", 1024),
+            _env_int("QVAC_IMAGE_STEPS", 16),
+        )
+    return (
+        engine,
+        _env_int("QVAC_IMAGE_SIZE", IMAGE_SIZE),
+        _env_int("QVAC_IMAGE_STEPS", IMAGE_STEPS),
+    )
+
+
+def video_profile() -> tuple[str, int, int, int, int, int]:
+    """Return (engine, width, height, frames, fps, steps) based on QVAC_VIDEO_ENGINE."""
+    engine = os.environ.get("QVAC_VIDEO_ENGINE", "wan").strip().lower() or "wan"
+    if engine == "ltx":
+        # LTX-2.3 supports native 1:1 square multiples of 32 and (8*k+1) frames @ 24 fps.
+        size = _env_int("QVAC_VIDEO_SIZE", 512)
+        return (
+            "ltx",
+            _env_int("QVAC_VIDEO_WIDTH", size),
+            _env_int("QVAC_VIDEO_HEIGHT", size),
+            _env_int("QVAC_VIDEO_FRAMES", 145),  # 145 frames @ 24 fps = 6.0s
+            _env_int("QVAC_VIDEO_FPS", 24),
+            _env_int("QVAC_VIDEO_STEPS", 8),
+        )
+    return (
+        engine,
+        _env_int("QVAC_VIDEO_WIDTH", VIDEO_WIDTH),
+        _env_int("QVAC_VIDEO_HEIGHT", VIDEO_HEIGHT),
+        _env_int("QVAC_VIDEO_FRAMES", VIDEO_FRAMES),
+        _env_int("QVAC_VIDEO_FPS", VIDEO_FPS),
+        _env_int("QVAC_VIDEO_STEPS", VIDEO_STEPS),
+    )
 # Viewers download AAC: about a tenth of the WAV's size with no audible loss for speech.
 AAC_BITRATE = "64k"
 # Distilled FLUX.2 Klein 4B runs at cfgScale=1 (no negative prompt). Mentioning
@@ -424,13 +474,14 @@ def generate_images(
     assets_dir.mkdir(parents=True, exist_ok=True)
     if not fallback_path.is_file():
         raise MediaError(f"fallback still does not exist: {fallback_path}")
+    engine, size, steps = image_profile()
     images: list[Path] = []
     for index, beat in enumerate(document.beats):
         if opening_anchor_room and index == 0:
             prompt = anchor_desk_prompt(opening_anchor_room, beat.visual_brief)
         else:
             prompt = image_prompt(beat.visual_brief)
-        key = content_key(prompt, IMAGE_STEPS, IMAGE_SIZE)
+        key = content_key(prompt, steps, size, engine) if engine != "flux2" else content_key(prompt, steps, size)
         output = assets_dir / f"{beat.id}-{key}.png"
         webp_output = assets_dir / f"{beat.id}-{key}.webp"
         if webp_output.is_file() and webp_output.stat().st_size > 0:
@@ -443,18 +494,18 @@ def generate_images(
             images.append(encoded)
             continue
         try:
-            response = media_worker.request(
-                {
-                    "op": "plate",
-                    "prompt": prompt,
-                    "output": str(output),
-                    "width": IMAGE_SIZE,
-                    "height": IMAGE_SIZE,
-                    "steps": IMAGE_STEPS,
-                    "seed": image_seed(beat.id),
-                },
-                timeout=timeout,
-            )
+            req = {
+                "op": "plate",
+                "prompt": prompt,
+                "output": str(output),
+                "width": size,
+                "height": size,
+                "steps": steps,
+                "seed": image_seed(beat.id),
+            }
+            if engine != "flux2":
+                req["engine"] = engine
+            response = media_worker.request(req, timeout=timeout)
             path = Path(response["result"]["path"])
             if not path.is_file() or path.stat().st_size == 0:
                 raise MediaError("image worker returned an empty or missing file")
@@ -474,20 +525,26 @@ def animate_beats(
     assets_dir: Path,
     *,
     budget: int | None = None,
+    every: int = 1,
     timeout: float | None = None,
     opening_anchor_room: str | None = None,
 ) -> list[Path | None]:
     """Optionally animate generated beat stills via QVAC image-to-video.
 
     Clips are content-hashed silent H.264 MP4s shared across languages. Any
-    fallback still, failure, or beat beyond ``budget`` returns ``None`` so the
-    still remains poster and fallback.
+    fallback still, failure, skipped cadence beat (when ``every > 1``), or beat
+    beyond ``budget`` returns ``None`` so the still remains poster and fallback.
     """
     assets_dir.mkdir(parents=True, exist_ok=True)
+    engine, width, height, frames, fps, steps = video_profile()
+    cadence = max(1, int(every))
     clips: list[Path | None] = []
     remaining = None if budget is None or budget < 0 else budget
     for index, (beat, still) in enumerate(zip(document.beats, image_paths)):
         if remaining is not None and remaining <= 0:
+            clips.append(None)
+            continue
+        if cadence > 1 and index % cadence != 0:
             clips.append(None)
             continue
         # Only animate beats with a generated still (skip fallback room stills).
@@ -498,9 +555,12 @@ def animate_beats(
             prompt = anchor_motion_prompt(opening_anchor_room)
         else:
             prompt = motion_prompt(beat.visual_brief)
-        key = content_key(
-            still.name, prompt, VIDEO_FRAMES, VIDEO_FPS, VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_STEPS
+        key_parts = (
+            (still.name, prompt, frames, fps, width, height, steps, engine)
+            if engine != "wan"
+            else (still.name, prompt, frames, fps, width, height, steps)
         )
+        key = content_key(*key_parts)
         mp4_path = assets_dir / f"{beat.id}-{key}.mp4"
         if mp4_path.is_file() and mp4_path.stat().st_size > 0:
             clips.append(mp4_path)
@@ -513,26 +573,26 @@ def animate_beats(
             init_image = still
             if still.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
                 temp_png = assets_dir / f"{beat.id}-{key}.init.png"
-                init_image = decode_still_to_png(still, temp_png, VIDEO_WIDTH, VIDEO_HEIGHT)
-            response = media_worker.request(
-                {
-                    "op": "animate",
-                    "image": str(init_image),
-                    "prompt": prompt,
-                    "output": str(raw_path),
-                    "width": VIDEO_WIDTH,
-                    "height": VIDEO_HEIGHT,
-                    "frames": VIDEO_FRAMES,
-                    "fps": VIDEO_FPS,
-                    "steps": VIDEO_STEPS,
-                    "seed": image_seed(beat.id),
-                },
-                timeout=timeout,
-            )
+                init_image = decode_still_to_png(still, temp_png, width, height)
+            req = {
+                "op": "animate",
+                "image": str(init_image),
+                "prompt": prompt,
+                "output": str(raw_path),
+                "width": width,
+                "height": height,
+                "frames": frames,
+                "fps": fps,
+                "steps": steps,
+                "seed": image_seed(beat.id),
+            }
+            if engine != "wan":
+                req["engine"] = engine
+            response = media_worker.request(req, timeout=timeout)
             produced = Path(response["result"]["path"])
             if produced.is_dir():
-                frames = sorted(produced.glob("frame-*.jpg"))
-                if not frames:
+                frames_list = sorted(produced.glob("frame-*.jpg"))
+                if not frames_list:
                     raise MediaError("video worker returned an empty frames directory")
                 from .studio import encode_room_clip
 
@@ -540,9 +600,9 @@ def animate_beats(
                     produced,
                     mp4_path,
                     reverse=False,
-                    width=VIDEO_WIDTH,
-                    height=VIDEO_HEIGHT,
-                    fps=VIDEO_FPS,
+                    width=width,
+                    height=height,
+                    fps=fps,
                 )
                 shutil.rmtree(produced, ignore_errors=True)
             else:

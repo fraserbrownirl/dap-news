@@ -365,7 +365,7 @@ test('optional beat video loops in sync with narration, survives language switch
   assert.equal(video.hidden, false);
   assert.equal(video.src, 'https://media.test/beat0.mp4');
   assert.equal(video.loop, false);
-  assert.equal(video.playbackRate, 0.65);
+  assert.equal(video.playbackRate, 0.92);
   assert.equal(video.paused, false);
 
   // Pausing audio pauses the clip; resuming plays it again.

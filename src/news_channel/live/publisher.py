@@ -4,6 +4,7 @@ import copy
 import hashlib
 import mimetypes
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -36,11 +37,13 @@ class CloudflarePublisher:
         *,
         transport: httpx.BaseTransport | None = None,
         timeout: float = 120,
+        upload_workers: int = 8,
     ):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.transport = transport
         self.timeout = timeout
+        self.upload_workers = max(1, int(upload_workers))
 
     def _client(self):
         return httpx.Client(transport=self.transport, timeout=self.timeout)
@@ -126,14 +129,27 @@ class CloudflarePublisher:
         remote = copy.deepcopy(bundle)
         replacements = {}
         assets = []
+        items: list[tuple[str, str, Path, str]] = []
         for media_url, local_path in bundle["media"].items():
             path = Path(local_path)
             if not path.is_file():
                 raise PublishError(f"missing edition media: {path}")
             filename = Path(media_url).name
             key = f"editions/{generation}/{filename}"
-            content_type = media_type(path.name)
-            uploaded = self._upload(key, path.read_bytes(), content_type)
+            items.append((media_url, key, path, media_type(path.name)))
+
+        def _upload_item(item: tuple[str, str, Path, str]) -> tuple[str, dict]:
+            media_url, key, path, content_type = item
+            return media_url, self._upload(key, path.read_bytes(), content_type)
+
+        workers = 1 if self.transport is not None else min(self.upload_workers, max(1, len(items)))
+        if workers > 1 and len(items) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_upload_item, items))
+        else:
+            results = [_upload_item(item) for item in items]
+
+        for media_url, uploaded in results:
             replacements[media_url] = uploaded["url"]
             assets.append(uploaded)
         for timeline in remote["channels"].values():

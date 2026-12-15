@@ -697,3 +697,50 @@ def test_interview_inbox_scan_and_multilingual_dual_voice_packaging(tmp_path):
     assert archived is not None and archived.is_dir()
     assert not pkt.exists()
     assert scan_interview_inbox(inbox) == []
+
+
+def test_flux3_and_ltx_profiles_and_selective_cadence(tmp_path, monkeypatch):
+    from news_channel.live.broadcast import animate_beats, image_profile, video_profile
+
+    monkeypatch.setenv("QVAC_IMAGE_ENGINE", "flux3")
+    monkeypatch.setenv("QVAC_VIDEO_ENGINE", "ltx")
+    assert image_profile() == ("flux3", 1024, 16)
+    assert video_profile() == ("ltx", 512, 512, 145, 24, 8)
+
+    doc = BroadcastDocument(
+        story_id="st-cadence",
+        url="https://example.com/st",
+        headline="Cadence test",
+        caption="Mixed video and stills",
+        language="en",
+        beats=[
+            VisualBeat(id=f"st-cadence-b{i}", sentence_start=i, sentence_end=i, text=f"Beat {i}.", visual_brief=f"Scene {i}")
+            for i in range(4)
+        ],
+    )
+    stills = []
+    for i in range(4):
+        p = tmp_path / f"st-cadence-b{i}.png"
+        p.write_bytes(b"fake-png")
+        stills.append(p)
+
+    seen_reqs = []
+
+    class FakeVideoWorker:
+        def request(self, req, timeout=None):
+            seen_reqs.append(req)
+            out = Path(req["output"])
+            out.write_bytes(b"fake-avi")
+            return {"result": {"path": str(out)}}
+
+    monkeypatch.setattr(
+        "news_channel.live.broadcast.encode_h264_mp4",
+        lambda src, dst: (dst.write_bytes(b"fake-mp4"), dst)[1],
+    )
+
+    clips = animate_beats(FakeVideoWorker(), doc, stills, tmp_path, budget=-1, every=2)
+    assert [c is not None for c in clips] == [True, False, True, False]
+    assert len(seen_reqs) == 2
+    assert seen_reqs[0]["engine"] == "ltx"
+    assert seen_reqs[0]["width"] == 512 and seen_reqs[0]["height"] == 512
+    assert seen_reqs[0]["frames"] == 145 and seen_reqs[0]["fps"] == 24

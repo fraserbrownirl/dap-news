@@ -192,7 +192,10 @@ def produce_stories(
     follow_links: bool = True,
     prior_sources: dict[str, list[str]] | None = None,
     animate_beats_limit: int = 0,
+    animate_every: int = 1,
     speech_workers: int = 1,
+    speech_threads: int = 4,
+    text_workers: int = 1,
     overlap_speech: bool = False,
     anchor_desk: bool = False,
 ) -> dict:
@@ -223,17 +226,43 @@ def produce_stories(
         timings[name] = round(now - clock, 1)
         clock = now
 
+    if mode in ("adapt", "verbatim") and fetch_remote and len(stories) > 1:
+        def _prefetch_one(story: Story) -> None:
+            text_path = assets_dir / f"{story.id}-text.json"
+            existing, skipped = _load_text(text_path, languages, expected_mode=mode)
+            if skipped is not None or "en" in existing:
+                return
+            try:
+                _resolve_and_checkpoint_sources(
+                    story,
+                    assets_dir,
+                    source_resolver=source_resolver,
+                    fetch_remote=fetch_remote,
+                    follow_links=follow_links,
+                    prior_urls=(prior_sources or {}).get(story.id, ()),
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                log.warning("Source prefetch failed for %s (%s); will retry inline", story.id, exc)
+
+        with ThreadPoolExecutor(max_workers=min(8, len(stories))) as prefetch_pool:
+            list(prefetch_pool.map(_prefetch_one, stories))
+        lap("source_prefetch_seconds")
+
     active_stories: list[Story] = []
     story_documents: list[dict[str, BroadcastDocument]] = []
     skipped_stories: list[dict[str, str]] = []
-    text_worker = text_worker or QvacWorker(worker_path=worker_path, timeout=timeout or 600.0)
+    use_parallel_localize = (
+        text_worker is None and max(1, int(text_workers)) > 1 and len(languages) > 1
+    )
+    en_only_languages = ["en"] if use_parallel_localize else languages
+    primary_text_worker = text_worker or QvacWorker(worker_path=worker_path, timeout=timeout or 600.0)
     try:
-        text_worker.start()
+        primary_text_worker.start()
         for story in stories:
             documents, skip_reason = _write_text(
                 story,
-                languages,
-                text_worker,
+                en_only_languages,
+                primary_text_worker,
                 assets_dir,
                 timeout,
                 mode=mode,
@@ -272,8 +301,8 @@ def produce_stories(
             )
             documents, _reason = _write_text(
                 fallback_story,
-                languages,
-                text_worker,
+                en_only_languages,
+                primary_text_worker,
                 assets_dir,
                 timeout,
                 mode=mode,
@@ -289,8 +318,62 @@ def produce_stories(
             active_stories.append(fallback_story)
             story_documents.append(documents)
             skipped_stories = [s for s in skipped_stories if s["id"] != fallback_story.id]
+
+        if use_parallel_localize and active_stories:
+            extra_count = min(max(1, int(text_workers)), len(languages) - 1) - 1
+            extra_workers = [
+                QvacWorker(worker_path=worker_path, timeout=timeout or 600.0)
+                for _ in range(extra_count)
+            ]
+            try:
+                for w in extra_workers:
+                    w.start()
+                worker_pool = [primary_text_worker, *extra_workers]
+                # Preload any already-checkpointed target languages per story.
+                for story, docs in zip(active_stories, story_documents):
+                    loaded, _ = _load_text(
+                        assets_dir / f"{story.id}-text.json", languages, expected_mode=mode
+                    )
+                    for lang, doc in loaded.items():
+                        if lang not in docs:
+                            docs[lang] = doc
+
+                # Partition target languages round-robin across LLM workers.
+                target_langs = list(languages[1:])
+                shards: list[list[str]] = [[] for _ in worker_pool]
+                for idx, lang in enumerate(target_langs):
+                    shards[idx % len(worker_pool)].append(lang)
+
+                def _localize_shard(pair: tuple[object, list[str]]) -> list[tuple[int, str, BroadcastDocument]]:
+                    w, shard_langs = pair
+                    produced: list[tuple[int, str, BroadcastDocument]] = []
+                    for lang in shard_langs:
+                        for s_idx, (story, docs) in enumerate(zip(active_stories, story_documents)):
+                            if lang in docs:
+                                continue
+                            doc = localize_document(story, docs["en"], w, lang, timeout)
+                            produced.append((s_idx, lang, doc))
+                    return produced
+
+                with ThreadPoolExecutor(max_workers=len(worker_pool)) as loc_pool:
+                    for shard_results in loc_pool.map(_localize_shard, zip(worker_pool, shards)):
+                        for s_idx, lang, doc in shard_results:
+                            story_documents[s_idx][lang] = doc
+
+                for story, docs in zip(active_stories, story_documents):
+                    _write_json(
+                        assets_dir / f"{story.id}-text.json",
+                        {
+                            "mode": mode,
+                            "skipped": False,
+                            "languages": {lang: doc.to_dict() for lang, doc in docs.items()},
+                        },
+                    )
+            finally:
+                for w in extra_workers:
+                    w.close()
     finally:
-        text_worker.close()
+        primary_text_worker.close()
     timings["stories"] = len(active_stories)
     timings["stories_skipped"] = len(skipped_stories)
     lap("text_seconds")
@@ -299,7 +382,23 @@ def produce_stories(
 
     def _narrate_language(lang: str) -> tuple[str, list[tuple[list[Path], list[float]]], float]:
         t_lang = time.monotonic()
-        worker = QvacMediaWorker(worker_path=media_worker_path, timeout=timeout or 600.0)
+        worker_env: dict[str, str] | None = None
+        if speech_workers > 1 and speech_threads > 0:
+            t_str = str(max(1, int(speech_threads)))
+            worker_env = {
+                "OMP_NUM_THREADS": t_str,
+                "OPENBLAS_NUM_THREADS": t_str,
+                "MKL_NUM_THREADS": t_str,
+                "NUMEXPR_NUM_THREADS": t_str,
+                "VECLIB_MAXIMUM_THREADS": t_str,
+                "ORT_INTRA_OP_NUM_THREADS": t_str,
+                "ORT_INTER_OP_NUM_THREADS": "1",
+            }
+        worker = QvacMediaWorker(
+            worker_path=media_worker_path,
+            timeout=timeout or 600.0,
+            env=worker_env,
+        )
         try:
             worker.start()
             result = [
@@ -372,6 +471,7 @@ def produce_stories(
                         story_images,
                         assets_dir,
                         budget=remaining,
+                        every=max(1, int(animate_every)),
                         timeout=timeout,
                         opening_anchor_room=opening_room,
                     )
@@ -417,8 +517,7 @@ def produce_stories(
         localized_images.append(resolved)
     images = localized_images
 
-    channel_bundles = {}
-    for language in languages:
+    def _encode_language(language: str) -> tuple[str, dict]:
         narration_path = assets_dir / f"channel-{language}-narration.wav"
         concatenate_wavs(
             [path for paths, _durations in narrated[language] for path in paths], narration_path
@@ -439,7 +538,17 @@ def produce_stories(
                 active_stories, story_documents, narrated[language], images, videos
             )
         ]
-        channel_bundles[language] = combine_story_bundles(story_bundles, audio_path)
+        return language, combine_story_bundles(story_bundles, audio_path)
+
+    channel_bundles = {}
+    if len(languages) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(languages))) as enc_pool:
+            for language, assembled in enc_pool.map(_encode_language, languages):
+                channel_bundles[language] = assembled
+    else:
+        for language in languages:
+            lang_key, assembled = _encode_language(language)
+            channel_bundles[lang_key] = assembled
     bundle = channel_bundles["en"]
     bundle["channels"] = {
         language: channel["timeline"] for language, channel in channel_bundles.items()

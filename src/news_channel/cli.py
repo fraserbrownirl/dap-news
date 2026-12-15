@@ -127,10 +127,28 @@ def main(argv: list[str] | None = None, worker_factory=None) -> int:
         help="Animate up to N generated beat stills per edition (-1 animates every beat)",
     )
     air_p.add_argument(
+        "--animate-every",
+        type=int,
+        default=1,
+        help="Animate every Nth beat per story when --animate-beats is active (e.g. 2 = ~50% mixed video/stills)",
+    )
+    air_p.add_argument(
         "--speech-workers",
         type=int,
         default=1,
         help="Concurrent CPU Supertonic 3 speech workers across languages (default: 1)",
+    )
+    air_p.add_argument(
+        "--speech-threads",
+        type=int,
+        default=4,
+        help="Pinned CPU/ONNX threads per parallel Supertonic 3 speech worker (default: 4)",
+    )
+    air_p.add_argument(
+        "--text-workers",
+        type=int,
+        default=1,
+        help="Concurrent Qwen3.5 9B workers for parallel localization across languages (default: 1)",
     )
     air_p.add_argument(
         "--overlap-speech",

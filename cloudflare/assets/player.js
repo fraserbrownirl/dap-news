@@ -233,6 +233,16 @@
         clip.playbackRate = playbackRate;
         clip.src = videoSrc;
         clip.load();
+        if (playbackRate === BEAT_CLIP_RATE) {
+          const tuneRate = () => {
+            if (Number.isFinite(clip.duration) && clip.duration >= 4.5) {
+              clip.defaultPlaybackRate = 0.92;
+              clip.playbackRate = 0.92;
+            }
+          };
+          if (clip.readyState >= 1) tuneRate();
+          else clip.addEventListener("loadedmetadata", tuneRate, { once: true });
+        }
       } else {
         clip.playbackRate = playbackRate;
       }
