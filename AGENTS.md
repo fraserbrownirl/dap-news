@@ -58,3 +58,5 @@ npm run test:syntax
 Run real-model and staging-dependent checks separately and report their exact evidence. Browser acceptance covers muted entry, language success and failure, no visible replay label, next-newsroom header, image rotation, pause/live resume, reconnection, and generation handoff. Staging publication also checks byte ranges, descriptor persistence, and coordinator recovery. Do not describe an unrun load test or real-model case as passing.
 
 Leave a clean, reviewable Git diff. Update README, PRD status, and this guide whenever behavior, commands, architecture, or operational invariants change. Report production actions and any remaining target work explicitly.
+
+Go-to-market notes (not engineering) live in ATLAS.md, GTM.md and LOG.md; coding agents can ignore them.
