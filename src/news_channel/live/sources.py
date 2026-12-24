@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import hashlib
 import html
+import ipaddress
 import logging
 import re
+import socket
+import time
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import urlparse
@@ -23,6 +26,7 @@ from .types import Story
 log = logging.getLogger(__name__)
 
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
+MAX_PAGE_SECONDS = 30.0
 DEFAULT_MAX_PAGE_CHARS = 20_000
 DEFAULT_FETCH_TIMEOUT = 15.0
 USER_AGENT = "DAP.news/0.2 (+https://dap.news)"
@@ -509,6 +513,28 @@ def fetch_x_post(
     return None
 
 
+def require_public_host(request: httpx.Request) -> None:
+    """Refuse links (and redirects) from feed posts into private networks."""
+    host = request.url.host
+    try:
+        found = socket.getaddrinfo(host, request.url.port or 443, type=socket.SOCK_STREAM)
+        addresses = [ipaddress.ip_address(item[4][0].split("%")[0]) for item in found]
+    except (OSError, ValueError) as err:
+        raise httpx.ConnectError(f"cannot resolve {host}: {err}", request=request) from err
+    if not addresses or not all(address.is_global for address in addresses):
+        raise httpx.ConnectError(f"refusing non-public host {host}", request=request)
+
+
+def _read_capped(resp: httpx.Response, deadline: float) -> bytes | None:
+    """Read a body, giving up once it is too large or too slow."""
+    body = bytearray()
+    for chunk in resp.iter_bytes():
+        body += chunk
+        if len(body) > MAX_SOURCE_BYTES or time.monotonic() > deadline:
+            return None
+    return bytes(body)
+
+
 def fetch_web_page(
     url: str,
     client: httpx.Client,
@@ -522,15 +548,22 @@ def fetch_web_page(
     if parsed.path.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp", ".mp4", ".zip")):
         return None
     try:
-        resp = client.get(
+        # Per-read timeouts never fire on a server that trickles bytes, so the
+        # whole page also has a deadline.
+        deadline = time.monotonic() + MAX_PAGE_SECONDS
+        with client.stream(
+            "GET",
             url,
             headers={"Accept": "text/html,application/xhtml+xml", "User-Agent": USER_AGENT},
-        )
-        if resp.status_code != 200 or len(resp.content) > MAX_SOURCE_BYTES:
+        ) as stream:
+            ctype = (stream.headers.get("Content-Type") or "").lower()
+            if stream.status_code != 200 or ("html" not in ctype and "text/plain" not in ctype):
+                return None
+            body = _read_capped(stream, deadline)
+        if body is None:
+            log.warning("Skipping oversized or stalled page %s", url)
             return None
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        if "html" not in ctype and "text/plain" not in ctype:
-            return None
+        resp = httpx.Response(200, headers={"Content-Type": ctype}, content=body)
         if "text/plain" in ctype:
             text = clean_source_text(resp.text)[:max_chars]
             title = ""
@@ -626,7 +659,11 @@ def resolve_story_sources(
         return [_fallback_story_entry(story, 0)]
 
     owns_client = client is None
-    http = client or httpx.Client(timeout=timeout, follow_redirects=True)
+    http = client or httpx.Client(
+        timeout=timeout,
+        follow_redirects=True,
+        event_hooks={"request": [require_public_host]},
+    )
     entries: list[SourceEntry] = []
     seen_urls: set[str] = set()
 
