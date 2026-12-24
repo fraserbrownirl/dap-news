@@ -280,3 +280,33 @@ def test_publisher_runs_after_mark_ready_and_retries_without_rebuilding(tmp_path
     assert builds == [(first.id, "preparing"), (newer.id, "preparing"), (newer.id, "ready")]
     assert publishes == [newer.id, newer.id]
     assert state.generation == newer.id
+
+
+def test_refused_edition_fails_alone_and_does_not_block_other_pulses(tmp_path):
+    from news_channel.live.publisher import PublishRejected
+
+    refused, other = edition("refused", "robotics"), edition("other", "weather-climate")
+    queue = EditionQueue(tmp_path / "queue.db")
+    queue.observe([refused, other], NOW)
+    state = ChannelState()
+
+    def publish(built, item):
+        if item.id == refused.id:
+            raise PublishRejected("409 stale edition")
+        return built
+
+    service = AirService(queue, list, lambda item: bundle(item.id), state, publisher=publish)
+    assert service.prepare_next(NOW) is False
+    assert queue.states()[refused.id] == "failed"
+    assert service.prepare_next(NOW) is True
+    assert state.generation == other.id
+
+
+def test_first_poll_happens_even_just_after_boot(tmp_path, monkeypatch):
+    monkeypatch.setattr("news_channel.live.air.time.monotonic", lambda: 5.0)
+    polls = []
+    queue = EditionQueue(tmp_path / "queue.db")
+    service = AirService(queue, lambda: polls.append(1) or [], None, ChannelState())
+    service.tick(NOW)
+    service.tick(NOW)
+    assert polls == [1]

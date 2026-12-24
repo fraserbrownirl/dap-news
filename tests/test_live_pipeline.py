@@ -225,3 +225,50 @@ def test_worker_error_propagates():
 
     with pytest.raises(WorkerError, match="simulated worker failure"):
         request_json(worker, {"op": "write", "story": {}})
+
+
+# -- localisation recovery ----------------------------------------------------
+
+
+def _english(beat_count):
+    from news_channel.live.types import BroadcastDocument, VisualBeat
+
+    return BroadcastDocument(
+        story_id=STORY.id,
+        url=STORY.url,
+        headline="Headline",
+        caption="Caption",
+        language="en",
+        beats=[
+            VisualBeat(id=f"{STORY.id}-b{i}", sentence_start=i, sentence_end=i, text=f"T{i}.", visual_brief="a")
+            for i in range(beat_count)
+        ],
+    )
+
+
+def test_truncated_localization_splits_the_batch_and_keeps_beat_order():
+    from news_channel.live.pipeline import localize_document
+
+    whole = localize_json_response(texts=["Uno.", "Dos.", "Tres."])
+    truncated = whole[: whole.index("Tres")]  # reply cut off at the token limit
+    worker = FakeWorker(
+        {
+            "localize": [
+                truncated,
+                truncated,
+                localize_json_response(texts=["Uno."]),
+                localize_json_response(texts=["Dos.", "Tres."]),
+            ]
+        }
+    )
+    document = localize_document(STORY, _english(3), worker, "es")
+    assert [beat.text for beat in document.beats] == ["Uno.", "Dos.", "Tres."]
+    assert [len(r["beats"]) for r in worker.requests] == [3, 3, 1, 2]
+
+
+def test_single_beat_localization_failure_still_raises():
+    from news_channel.live.pipeline import localize_document
+
+    worker = FakeWorker({"localize": ["{bad", "{bad"]})
+    with pytest.raises(ValueError, match="still invalid"):
+        localize_document(STORY, _english(1), worker, "es")

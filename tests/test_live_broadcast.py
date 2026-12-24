@@ -748,3 +748,79 @@ def test_flux3_and_ltx_profiles_and_selective_cadence(tmp_path, monkeypatch):
     assert seen_reqs[0]["engine"] == "ltx"
     assert seen_reqs[0]["width"] == 512 and seen_reqs[0]["height"] == 512
     assert seen_reqs[0]["frames"] == 145 and seen_reqs[0]["fps"] == 24
+
+
+def test_failed_translation_keeps_finished_languages_for_the_next_attempt(tmp_path, monkeypatch):
+    import json
+
+    from news_channel.live import producer
+    from news_channel.live.types import Story
+    from tests.fakes import localize_json_response
+
+    calls = []
+    broken = {"fr"}
+    write = json.dumps(
+        {
+            "headline": "Trial",
+            "caption": "Trial",
+            "beats": [{"sentences": ["First point."], "visual_brief": "A robot lifts a crate"}],
+        }
+    )
+
+    class Text:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def close(self):
+            pass
+
+        def request(self, payload, timeout=None):
+            op, language = payload["op"], payload.get("language")
+            calls.append((op, language))
+            text = write if op == "write" else localize_json_response(texts=["Uno."])
+            if language in broken:
+                text = "{bad"
+            return {"ok": True, "result": {"text": text}}
+
+    monkeypatch.setattr(producer, "QvacWorker", Text)
+    story = Story("robotics-04", "Robot", "Summary", "https://example.test/original", room="technology")
+
+    def produce():
+        return producer.produce_stories(
+            [story], tmp_path, ["en", "es", "fr", "de"], media_worker=StartableMedia(), text_workers=2
+        )
+
+    with pytest.raises(ValueError, match="still invalid"):
+        produce()
+    calls.clear()
+    broken.clear()
+    assert set(produce()["channels"]) == {"en", "es", "fr", "de"}
+    assert calls == [("localize", "fr")]
+
+
+@pytest.mark.parametrize(
+    ("workers", "threads", "expected"), [(1, 0, None), (1, 2, "2"), (3, 0, "4"), (3, 2, "2")]
+)
+def test_speech_thread_cap_reaches_the_worker(tmp_path, monkeypatch, workers, threads, expected):
+    from news_channel.live import producer
+    from news_channel.live.types import Story
+
+    seen = []
+
+    class Media(StartableMedia):
+        def __init__(self, env=None, **_kwargs):
+            super().__init__()
+            seen.append(env)
+
+    monkeypatch.setattr(producer, "QvacMediaWorker", Media)
+    story = Story("robotics-04", "Robot", "Summary", "https://example.test/original", room="technology")
+    producer.produce_stories(
+        [story], tmp_path, ["en", "es", "fr"], text_worker=text_worker(),
+        speech_workers=workers, speech_threads=threads, overlap_speech=True,
+    )
+    envs = [env for env in seen if env]
+    assert len(envs) == (3 if expected else 0)
+    assert all(env == {"QVAC_SPEECH_THREADS": expected} for env in envs)

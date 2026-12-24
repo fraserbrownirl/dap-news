@@ -218,6 +218,13 @@ class EditionQueue:
             self.db.execute("ROLLBACK")
             raise
 
+    def reject(self, edition_id: str) -> None:
+        """Fail one ready edition the channel refused; its pulse stays schedulable."""
+        self.db.execute(
+            "UPDATE editions SET state='failed' WHERE id=? AND state='ready'",
+            (edition_id,),
+        )
+
     def is_ready(
         self, edition_id: str, now: datetime | None = None, freshness_sec: int = 7200
     ) -> bool:

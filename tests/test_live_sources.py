@@ -7,6 +7,7 @@ import wave
 from pathlib import Path
 
 import httpx
+import pytest
 
 from news_channel.live.cli import resolve_broadcast_mode
 from news_channel.live.pipeline import (
@@ -638,3 +639,71 @@ def test_resolve_broadcast_mode_defaults_to_adapt_and_respects_legacy_flags():
     assert resolve_broadcast_mode(Args(broadcast_mode="adapt", verbatim=False)) == "adapt"
     assert resolve_broadcast_mode(Args(broadcast_mode="verbatim")) == "verbatim"
     assert resolve_broadcast_mode(Args(broadcast_mode="summary")) == "summary"
+
+
+@pytest.mark.parametrize(
+    ("address", "allowed"),
+    [
+        ("127.0.0.1", False),
+        ("169.254.169.254", False),
+        ("10.0.0.5", False),
+        ("::1", False),
+        ("93.184.216.34", True),
+    ],
+)
+def test_linked_pages_cannot_reach_private_hosts(monkeypatch, address, allowed):
+    from news_channel.live import sources
+
+    monkeypatch.setattr(
+        sources.socket, "getaddrinfo", lambda *_a, **_k: [(0, 0, 0, "", (address, 443))]
+    )
+    page = "<html><body><article><p>" + "A public paragraph of reporting. " * 10 + "</p></article></body></html>"
+
+    def handler(request):
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"Location": "https://second.test/page"})
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, text=page)
+
+    with httpx.Client(
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+        event_hooks={"request": [sources.require_public_host]},
+    ) as client:
+        result = sources.fetch_web_page("https://first.test/start", client)
+    assert (result is not None) is allowed
+
+
+def test_oversized_and_trickling_pages_are_abandoned(monkeypatch):
+    from news_channel.live import sources
+
+    monkeypatch.setattr(sources, "MAX_PAGE_BYTES", 1_000_000)
+    sent = []
+
+    def body():
+        for _ in range(100):
+            sent.append(1)
+            yield b"x" * 100_000
+
+    def handler(_request):
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, content=body())
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert sources.fetch_web_page("https://big.test/", client) is None
+        assert len(sent) < 20  # stopped at the cap, not after the whole body
+        sent.clear()
+        monkeypatch.setattr(sources, "MAX_PAGE_SECONDS", -1.0)
+        assert sources.fetch_web_page("https://slow.test/", client) is None
+        assert len(sent) == 1
+
+
+def test_utility_classes_do_not_hide_the_article():
+    from news_channel.live.sources import extract_html_article
+
+    body = "The article body reports what happened in detail. " * 5
+    page = (
+        f'<main><div class="w-full toc-visible:md:grid-cols-10"><p>{body}</p></div>'
+        '<div class="toc md:block"><p>Contents list that should never be read aloud.</p></div></main>'
+    )
+    _title, text = extract_html_article(page)
+    assert "what happened in detail" in text
+    assert "Contents list" not in text

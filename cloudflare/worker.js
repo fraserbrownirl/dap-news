@@ -1084,6 +1084,7 @@ export default {
         return json({ error: error.message }, 400);
       }
     }
-    return env.ASSETS.fetch(request);
+    // Static assets are served before the Worker runs, so nothing else exists here.
+    return json({ error: 'not found' }, 404);
   },
 };

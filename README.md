@@ -154,7 +154,7 @@ await unloadModel({ modelId: id });
 | Stage | Model | SDK constant | Role |
 |---|---|---|---|
 | Broadcast adaptation & localization | **Qwen3.5 9B** (Q4_K_M) | `QWEN3_5_9B_MULTIMODAL_Q4_K_M` | Adapts resolved primary posts, cleaned linked articles, and `also` reactions into full-depth BBC-style spoken broadcast beats with wordless visual briefs (`op: "adapt"`, skipping non-news promotional pages; `--broadcast-mode verbatim|summary` also available), then translates every beat without summarizing. |
-| Speech | **Supertonic 3** (Q8_0) | `TTS_MULTILINGUAL_SUPERTONIC3_Q8_0` | Synthesizes 24 kHz mono WAV per beat across Supertonic 3's 31 languages (`voice: F1`, 5 inference steps), parallelizable across languages with `--speech-workers N`. |
+| Speech | **Supertonic 3** (Q8_0) | `TTS_MULTILINGUAL_SUPERTONIC3_Q8_0` | Synthesizes 24 kHz mono WAV per beat across Supertonic 3's 31 languages (`voice: F1`, 5 inference steps on CPU or 16 on GPU, override with `QVAC_SPEECH_STEPS`), parallelizable across languages with `--speech-workers N`. Runs on CPU by default; `QVAC_SPEECH_DEVICE=gpu` moves it to the GPU and `--speech-threads N` caps each worker's CPU threads. |
 | Beat illustrations | **FLUX.2 Klein 4B** (Q4_0 + VAE) | `FLUX_2_KLEIN_4B_Q4_0`, `FLUX_2_KLEIN_4B_VAE` | Generates 768×768 editorial illustrations in 4 distilled steps (`guidance: 3.5`, `cfgScale: 1`), encoded to WebP (`quality 82`). |
 | Image text encoder | **Qwen3 4B** (Q4_K_M) | `QWEN3_4B_Q4_K_M` | Conditions FLUX.2 prompts inside `sdcpp-generation`. |
 | Animated beats (optional) | **ABot-World 0.5B** (`QVAC_VIDEO_ENGINE=world`) or **Wan 2.1 I2V 14B** | `ABOT_WORLD_0_5B_Q8_0`, `WAN2_1_I2V_14B_480P_Q4_K_M` | Optional post-image pass (`--animate-beats N`, or `-1` for every beat) generating silent H.264 MP4 motion loops shared across languages; still remains poster and fallback. |
@@ -186,7 +186,7 @@ flowchart LR
 - **Resumability & local state:** under `--output-dir`:
   - `editions.sqlite` — queue, `pulse_turns` round-robin table (used by both `claim_next` and `next_ready`), and per-edition retry counts (capped at 3 attempts before marking `failed`).
   - `checkpoint.json` — current and pending generation state (media map pruned to active/pending only).
-  - `editions/<id>/` — `edition.json`, `source.json`, `source-notes.json`, `channel.json`, `timeline.json`, `timings.json`, per-story `*-text.json` checkpoints, and content-hashed media files written atomically via `.part` renames. Interrupted builds resume without repeating finished work.
+  - `editions/<id>/` — `edition.json`, `source.json`, `source-notes.json`, `channel.json`, `timeline.json`, `timings.json`, per-story `*-text.json` checkpoints, and content-hashed media files written atomically via `.part` renames. Each translation is checkpointed as it finishes, so interrupted builds resume without repeating finished work.
   - After each handoff, local folders in `aired`/`expired`/`failed`/`superseded` states older than `KEEP_LOCAL_DAYS` (3 days in `air.py`) are deleted automatically.
 
 ### Cloudflare API, R2 layout & security model
@@ -214,7 +214,7 @@ flowchart LR
 **Security & consistency guarantees:**
 - **Fail-closed auth:** constant-time Bearer `PUBLISH_TOKEN` validation runs on both the outer Worker and inside `ChannelCoordinator` (returns `401` if unset or mismatched).
 - **Origin & prefix binding:** `POST /api/publish` requires every beat `audio`/`image` and provenance URL to match the channel's exact deployment `origin` and `/media/editions/<generation>/` prefix.
-- **Atomic publication:** media uploads are verified via cache-busted `HEAD` (with `Range: bytes=0-0` fallback) before descriptor submission; `ChannelCoordinator` rejects (`409`) overwriting an unpromoted `pending` edition or reusing a generation ID with different content.
+- **Atomic publication:** media uploads are verified via cache-busted `HEAD` (with `Range: bytes=0-0` fallback) before descriptor submission; `ChannelCoordinator` rejects (`409`) overwriting an unpromoted `pending` edition or reusing a generation ID with different content. An occupied pending slot leaves the local edition `ready` for retry; a permanent refusal (stale, invalid, or reused ID) marks only that edition `failed`, so other pulses keep publishing.
 - **Hardened inputs:** RSS fallback parsing caps XML at 2 MB and rejects `<!DOCTYPE`/`<!ENTITY` declarations. The browser player renders all copy with `textContent` (no `innerHTML`). The local producer HTTP server binds to `127.0.0.1` by default and logs a warning if bound non-loopback.
 - **Flat viewer cost:** ordinary status polls are read-only (~250 B every ~30 s; storage writes happen only on handoffs and replay cycle boundaries), descriptors and media are immutable R2 objects, and Cloudflare charges $0 egress.
 
@@ -297,7 +297,6 @@ Test locally first via [Local quickstart](#local-quickstart), then run 24/7 with
 - **Lip-synced anchors:** on-screen room anchors lip-synced to each language's narration.
 - **Real interviews:** recorded or remote guests woven alongside generated reports.
 - **Additional languages:** African languages once both a TranslatePsy pair and working QVAC speech profile are configured.
-- **GPU speech acceleration:** Supertonic 3 currently runs on CPU (~50% of build time); benchmarking GPU execution is the next throughput win.
 - **Audio-only HLS:** remains a [PRD](PRD.md) target if external players or radio partners need a stream URL.
 
 ---
@@ -411,6 +410,8 @@ curl --fail --silent -X POST https://dap.news/api/emergency/refresh \
   -d '{}'
 ```
 
+The supervisor runs Supertonic 3 on the GPU (`QVAC_SPEECH_DEVICE=gpu`, 3 workers, 2 CPU threads each). Do not lower the GPU's 16 inference steps to the CPU's 5: transcription tests showed clearly more errors in Arabic, German, and Japanese at 5. Keep an explicit thread cap on container hosts: by default each speech worker starts a thread per *host* core, which hits the container's CPU quota and thread limit. The log line `speech backend: gpu` confirms placement; `WARNING: GPU speech was requested but fell back to CPU` means editions will take hours. Set `QVAC_SPEECH_DEVICE=cpu SPEECH_WORKERS=1 SPEECH_THREADS=4` to go back to CPU speech.
+
 #### Inspect queue and logs
 
 ```bash
@@ -494,7 +495,7 @@ Player behavior contract:
 
 - Narration is one range-capable AAC (`.m4a`) file per language per edition; beat illustrations are WebP (falling back to WAV/PNG if FFmpeg is missing or fails). Audio-only HLS, moving playlists, `hls.js`, and HLS sequence counters are unbuilt PRD targets.
 - Broadcast adaptation (`--broadcast-mode adapt`, default; `--fetch-sources` on by default) strips web page chrome/FAQs/testimonials, skips pure non-news promotional items (recording them in `source-notes.json`), and adapts every real story's resolved posts, linked articles, and `also` reactions into full-depth BBC-style spoken broadcast beats with per-beat `author`/`url` provenance; pass `--broadcast-mode verbatim` for raw sentence-by-sentence reading or `--broadcast-mode summary` for legacy 1–2 beat summaries.
-- Optional beat animation (`--animate-beats N`, or `-1` for every beat, with `QVAC_VIDEO_ENGINE=world|wan`), opening-beat newsroom anchor desk framing (`--anchor-desk`, on by default; subsequent beats cut to chunk visuals), parallel CPU speech (`--speech-workers N`, plus `--overlap-speech` to overlap CPU speech with GPU visuals on dedicated-GPU hosts), one-off studio transition packs (`news-channel studio --rooms desk,technology|all`, live under `keep/studio/studio-v1/`), and the private off-channel live interview studio (`interview/server.mjs`, `interview/client.html`, `interview/benchmark.mjs`, exporting recorded interviews via `POST /api/session/export` into `--interview-inbox` for 15-language dual-voice broadcast packaging) are implemented; the player includes native labels for all 31 Supertonic 3 + 5 Chatterbox languages plus RTL support (`ar`, `he`).
+- Optional beat animation (`--animate-beats N`, or `-1` for every beat, with `QVAC_VIDEO_ENGINE=world|wan`), opening-beat newsroom anchor desk framing (`--anchor-desk`, on by default; subsequent beats cut to chunk visuals), parallel CPU or GPU speech (`--speech-workers N`, plus `--overlap-speech` to overlap speech with GPU visuals on dedicated-GPU hosts), one-off studio transition packs (`news-channel studio --rooms desk,technology|all`, live under `keep/studio/studio-v1/`), and the private off-channel live interview studio (`interview/server.mjs`, `interview/client.html`, `interview/benchmark.mjs`, exporting recorded interviews via `POST /api/session/export` into `--interview-inbox` for 15-language dual-voice broadcast packaging) are implemented; the player includes native labels for all 31 Supertonic 3 + 5 Chatterbox languages plus RTL support (`ar`, `he`).
 - English, Spanish, and French are enabled. Any African language requires both a configured TranslatePsy pair and a working QVAC speech profile before appearing in the picker.
 - Full-screen was deliberately removed in the accepted UI handoff.
 - The production path never includes semantic judging, transcription review, image-quality models, routine human approval, or per-viewer inference.
