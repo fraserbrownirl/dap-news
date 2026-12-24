@@ -26,6 +26,8 @@ from .types import Story
 log = logging.getLogger(__name__)
 
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
+# Script-heavy publisher pages run to several MB; reading stops at the cap.
+MAX_PAGE_BYTES = 8 * 1024 * 1024
 MAX_PAGE_SECONDS = 30.0
 DEFAULT_MAX_PAGE_CHARS = 20_000
 DEFAULT_FETCH_TIMEOUT = 15.0
@@ -530,7 +532,7 @@ def _read_capped(resp: httpx.Response, deadline: float) -> bytes | None:
     body = bytearray()
     for chunk in resp.iter_bytes():
         body += chunk
-        if len(body) > MAX_SOURCE_BYTES or time.monotonic() > deadline:
+        if len(body) > MAX_PAGE_BYTES or time.monotonic() > deadline:
             return None
     return bytes(body)
 

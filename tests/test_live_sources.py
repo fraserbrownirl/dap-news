@@ -676,6 +676,7 @@ def test_linked_pages_cannot_reach_private_hosts(monkeypatch, address, allowed):
 def test_oversized_and_trickling_pages_are_abandoned(monkeypatch):
     from news_channel.live import sources
 
+    monkeypatch.setattr(sources, "MAX_PAGE_BYTES", 1_000_000)
     sent = []
 
     def body():
@@ -688,7 +689,7 @@ def test_oversized_and_trickling_pages_are_abandoned(monkeypatch):
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         assert sources.fetch_web_page("https://big.test/", client) is None
-        assert len(sent) < 30  # stopped at the cap, not after the whole body
+        assert len(sent) < 20  # stopped at the cap, not after the whole body
         sent.clear()
         monkeypatch.setattr(sources, "MAX_PAGE_SECONDS", -1.0)
         assert sources.fetch_web_page("https://slow.test/", client) is None
