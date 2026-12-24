@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .preview import PreviewServer
+from .publisher import PublishRejected
 from .queue import EditionQueue
 
 log = logging.getLogger(__name__)
@@ -328,7 +329,13 @@ class AirService:
             if not self.queue.is_ready(edition.id, finished_at, freshness_sec=self.freshness_sec):
                 return False
             if self.publisher is not None:
-                bundle = self.publisher(bundle, edition)
+                try:
+                    bundle = self.publisher(bundle, edition)
+                except PublishRejected:
+                    # Retrying would block every other pulse until this one expired.
+                    log.exception("Channel refused edition %s; marking it failed", edition.id)
+                    self.queue.reject(edition.id)
+                    return False
                 finished_at = self._now(now)
             selected = self.queue.next_ready(
                 finished_at,

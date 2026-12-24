@@ -136,13 +136,13 @@ def main(argv: list[str] | None = None, worker_factory=None) -> int:
         "--speech-workers",
         type=int,
         default=1,
-        help="Concurrent CPU Supertonic 3 speech workers across languages (default: 1)",
+        help="Concurrent Supertonic 3 speech workers across languages (default: 1)",
     )
     air_p.add_argument(
         "--speech-threads",
         type=int,
-        default=4,
-        help="Pinned CPU/ONNX threads per parallel Supertonic 3 speech worker (default: 4)",
+        default=0,
+        help="CPU thread cap per Supertonic 3 speech worker (0: engine default, or 4 with several workers)",
     )
     air_p.add_argument(
         "--text-workers",
@@ -153,7 +153,7 @@ def main(argv: list[str] | None = None, worker_factory=None) -> int:
     air_p.add_argument(
         "--overlap-speech",
         action="store_true",
-        help="Run CPU Supertonic 3 speech concurrently with GPU images/video (for dedicated-GPU hosts)",
+        help="Run Supertonic 3 speech concurrently with GPU images/video (for dedicated-GPU hosts)",
     )
     air_p.add_argument(
         "--anchor-desk",

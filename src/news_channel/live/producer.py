@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -24,6 +25,8 @@ from .types import BroadcastDocument, Story, document_from_dict
 from .worker import QvacWorker
 
 log = logging.getLogger(__name__)
+
+DEFAULT_PARALLEL_SPEECH_THREADS = 4
 
 
 def _write_json(path: Path, data: dict) -> None:
@@ -57,6 +60,17 @@ def _load_text(
         )
     except (OSError, ValueError, KeyError, TypeError):
         return {}, None
+
+
+def _save_text(path: Path, mode: str, documents: dict[str, BroadcastDocument]) -> None:
+    _write_json(
+        path,
+        {
+            "mode": mode,
+            "skipped": False,
+            "languages": {lang: doc.to_dict() for lang, doc in documents.items()},
+        },
+    )
 
 
 def _load_sources(path: Path) -> list[SourceEntry]:
@@ -129,6 +143,10 @@ def _write_text(
     if skipped_reason is not None and allow_skip:
         return None, skipped_reason
 
+    if all(language in documents for language in languages):
+        # Nothing to add. Rewriting here would drop saved languages not asked for.
+        return documents, None
+
     if "en" not in documents:
         if mode in ("adapt", "verbatim"):
             entries = _resolve_and_checkpoint_sources(
@@ -164,14 +182,7 @@ def _write_text(
             documents[language] = localize_document(
                 story, documents["en"], text_worker, language, timeout
             )
-    _write_json(
-        path,
-        {
-            "mode": mode,
-            "skipped": False,
-            "languages": {lang: doc.to_dict() for lang, doc in documents.items()},
-        },
-    )
+    _save_text(path, mode, documents)
     return documents, None
 
 
@@ -194,7 +205,7 @@ def produce_stories(
     animate_beats_limit: int = 0,
     animate_every: int = 1,
     speech_workers: int = 1,
-    speech_threads: int = 4,
+    speech_threads: int = 0,
     text_workers: int = 1,
     overlap_speech: bool = False,
     anchor_desk: bool = False,
@@ -344,31 +355,23 @@ def produce_stories(
                 for idx, lang in enumerate(target_langs):
                     shards[idx % len(worker_pool)].append(lang)
 
-                def _localize_shard(pair: tuple[object, list[str]]) -> list[tuple[int, str, BroadcastDocument]]:
+                # Checkpoint each translation as it lands: one bad reply must not
+                # discard the finished languages of a whole edition.
+                checkpoint_lock = threading.Lock()
+
+                def _localize_shard(pair: tuple[object, list[str]]) -> None:
                     w, shard_langs = pair
-                    produced: list[tuple[int, str, BroadcastDocument]] = []
                     for lang in shard_langs:
-                        for s_idx, (story, docs) in enumerate(zip(active_stories, story_documents)):
+                        for story, docs in zip(active_stories, story_documents):
                             if lang in docs:
                                 continue
                             doc = localize_document(story, docs["en"], w, lang, timeout)
-                            produced.append((s_idx, lang, doc))
-                    return produced
+                            with checkpoint_lock:
+                                docs[lang] = doc
+                                _save_text(assets_dir / f"{story.id}-text.json", mode, docs)
 
                 with ThreadPoolExecutor(max_workers=len(worker_pool)) as loc_pool:
-                    for shard_results in loc_pool.map(_localize_shard, zip(worker_pool, shards)):
-                        for s_idx, lang, doc in shard_results:
-                            story_documents[s_idx][lang] = doc
-
-                for story, docs in zip(active_stories, story_documents):
-                    _write_json(
-                        assets_dir / f"{story.id}-text.json",
-                        {
-                            "mode": mode,
-                            "skipped": False,
-                            "languages": {lang: doc.to_dict() for lang, doc in docs.items()},
-                        },
-                    )
+                    list(loc_pool.map(_localize_shard, zip(worker_pool, shards)))
             finally:
                 for w in extra_workers:
                     w.close()
@@ -382,18 +385,10 @@ def produce_stories(
 
     def _narrate_language(lang: str) -> tuple[str, list[tuple[list[Path], list[float]]], float]:
         t_lang = time.monotonic()
-        worker_env: dict[str, str] | None = None
-        if speech_workers > 1 and speech_threads > 0:
-            t_str = str(max(1, int(speech_threads)))
-            worker_env = {
-                "OMP_NUM_THREADS": t_str,
-                "OPENBLAS_NUM_THREADS": t_str,
-                "MKL_NUM_THREADS": t_str,
-                "NUMEXPR_NUM_THREADS": t_str,
-                "VECLIB_MAXIMUM_THREADS": t_str,
-                "ORT_INTRA_OP_NUM_THREADS": t_str,
-                "ORT_INTER_OP_NUM_THREADS": "1",
-            }
+        # 0 keeps the engine default (every host core) for a lone worker; parallel
+        # workers always need a cap or they exhaust the container's thread limit.
+        threads = speech_threads or (DEFAULT_PARALLEL_SPEECH_THREADS if speech_workers > 1 else 0)
+        worker_env = {"QVAC_SPEECH_THREADS": str(threads)} if threads > 0 else None
         worker = QvacMediaWorker(
             worker_path=media_worker_path,
             timeout=timeout or 600.0,
@@ -416,8 +411,8 @@ def produce_stories(
     speech_futures = []
     speech_started = time.monotonic()
     if run_parallel_speech and overlap_speech:
-        # On dedicated GPU hosts with separate CPU RAM, run CPU Supertonic 3
-        # concurrently while FLUX images + ABot-World video run on the GPU.
+        # On dedicated GPU hosts, run Supertonic 3 (CPU, or GPU with
+        # QVAC_SPEECH_DEVICE=gpu) concurrently while FLUX images + ABot-World video run on the GPU.
         speech_pool = ThreadPoolExecutor(max_workers=min(max(1, speech_workers), len(languages)))
         speech_futures = [speech_pool.submit(_narrate_language, lang) for lang in languages]
     elif run_parallel_speech:

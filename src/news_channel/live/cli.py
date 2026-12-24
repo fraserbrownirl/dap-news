@@ -267,7 +267,7 @@ def run_air(args, config) -> int:
                 animate_beats_limit=getattr(args, "animate_beats", 0),
                 animate_every=max(1, getattr(args, "animate_every", 1)),
                 speech_workers=max(1, getattr(args, "speech_workers", 1)),
-                speech_threads=max(1, getattr(args, "speech_threads", 4)),
+                speech_threads=max(0, getattr(args, "speech_threads", 0)),
                 text_workers=max(1, getattr(args, "text_workers", 1)),
                 overlap_speech=bool(getattr(args, "overlap_speech", False)),
                 anchor_desk=bool(getattr(args, "anchor_desk", True)),

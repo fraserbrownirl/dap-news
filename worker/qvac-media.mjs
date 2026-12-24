@@ -135,6 +135,31 @@ async function releaseWorld() {
   }
 }
 
+// Supertonic defaults to every host CPU core, which starves CPU-quota containers.
+// QVAC_SPEECH_DEVICE=gpu offloads it; QVAC_SPEECH_THREADS caps its CPU threads.
+function speechPlacement() {
+  const threads = Number.parseInt(process.env.QVAC_SPEECH_THREADS || '', 10);
+  return {
+    ...(process.env.QVAC_SPEECH_DEVICE === 'gpu' ? { useGpu: true } : {}),
+    ...(threads > 0 ? { threads } : {}),
+  };
+}
+
+async function logSpeechBackend(result) {
+  if (!speechModel || speechModel.backendLogged) return;
+  speechModel.backendLogged = true;
+  const wantsGpu = process.env.QVAC_SPEECH_DEVICE === 'gpu';
+  try {
+    const stats = await result.stats;
+    if (stats?.backendDevice === undefined) return;
+    const onGpu = stats.backendDevice === 1;
+    log(`speech backend: ${onGpu ? 'gpu' : 'cpu'} (id ${stats.backendId})`);
+    if (wantsGpu && !onGpu) log('WARNING: GPU speech was requested but fell back to CPU');
+  } catch {
+    // Diagnostics only; never fail narration.
+  }
+}
+
 async function ensureSpeech(language, sampleRate, voice = 'F1') {
   if (
     speechModel?.language === language
@@ -152,6 +177,7 @@ async function ensureSpeech(language, sampleRate, voice = 'F1') {
       voice,
       ttsSpeed: 1.0,
       ttsNumInferenceSteps: 5,
+      ...speechPlacement(),
       // Speech carries nothing audible above 12 kHz; 24 kHz halves the files.
       ...(sampleRate ? { outputSampleRate: sampleRate } : {}),
     },
@@ -188,6 +214,7 @@ async function speak(request) {
   const pcm = await result.buffer;
   const producedRate = (await result.sampleRate) ?? sampleRate ?? 44100;
   if (!pcm || pcm.length === 0) throw new Error('TTS returned an empty buffer');
+  await logSpeechBackend(result);
   const audio = int16ArrayToBuffer(pcm);
   const wav = Buffer.concat([createWavHeader(audio.length, producedRate), audio]);
   writeAtomically(request.output, wav);

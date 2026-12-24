@@ -4,6 +4,7 @@ and the write/localize orchestration used by the CLI."""
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from typing import Protocol
@@ -11,6 +12,8 @@ from typing import Protocol
 from .sources import SourceEntry, split_sentences
 from .types import BroadcastDocument, LocalizedBeat, Story, VisualBeat
 from .worker import WorkerError
+
+log = logging.getLogger(__name__)
 
 # Keep each Qwen adapt/chunk/localize call well within the 8192-token context
 # window while supporting deep multi-source stories and long linked pages.
@@ -582,12 +585,19 @@ def chunk_source_entries(
     )
 
 
-def localize_document(story, english, worker, language, timeout=None):
-    batches = _localize_batches(list(english.beats))
-    localized_beats: list[dict] = []
-    headline = english.headline
-    caption = english.caption
-    for index, batch in enumerate(batches):
+def _localize_batch(
+    english: BroadcastDocument,
+    batch: list[VisualBeat],
+    worker: Worker,
+    language: str,
+    timeout: float | None,
+) -> dict:
+    """Localize one batch, halving it when the reply stays malformed.
+
+    A reply cut off at the token limit fails the same way on every retry, so
+    smaller requests are the only recovery. A single beat that still fails raises.
+    """
+    try:
         data = request_json(
             worker,
             {
@@ -599,14 +609,36 @@ def localize_document(story, english, worker, language, timeout=None):
             },
             timeout=timeout,
         )
+        if len(data["beats"]) != len(batch):
+            raise ValueError(
+                f"localization returned {len(data['beats'])} beats, expected {len(batch)}"
+            )
+        return data
+    except ValueError as err:
+        if len(batch) < 2:
+            raise
+        log.warning(
+            "Localization of %s to %s failed for %d beats (%s); splitting the batch",
+            english.story_id,
+            language,
+            len(batch),
+            err,
+        )
+    middle = len(batch) // 2
+    first = _localize_batch(english, batch[:middle], worker, language, timeout)
+    second = _localize_batch(english, batch[middle:], worker, language, timeout)
+    return {**first, "beats": [*first["beats"], *second["beats"]]}
+
+
+def localize_document(story, english, worker, language, timeout=None):
+    localized_beats: list[dict] = []
+    headline = english.headline
+    caption = english.caption
+    for index, batch in enumerate(_localize_batches(list(english.beats))):
+        data = _localize_batch(english, batch, worker, language, timeout)
         if index == 0:
             headline = data["headline"]
             caption = data["caption"]
-        if len(data["beats"]) != len(batch):
-            raise ValueError(
-                f"localization batch {index} returned {len(data['beats'])} beats, "
-                f"expected {len(batch)}"
-            )
         localized_beats.extend(data["beats"])
     return build_localized_document(
         story,

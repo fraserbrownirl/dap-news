@@ -184,3 +184,26 @@ def test_publisher_uploads_verifies_and_rewrites_optional_beat_video(tmp_path):
             "https://staging.example/media/editions/generation-video/beat0.mp4"
         )
         assert "video" not in timeline["beats"][1]
+
+
+@pytest.mark.parametrize(
+    ("status", "error", "permanent"),
+    [
+        (409, "stale edition", True),
+        (409, "generation ID was already used for different content", True),
+        (400, "invalid generation", True),
+        (409, "pending edition already scheduled", False),
+        (401, "unauthorized", False),
+    ],
+)
+def test_only_verdicts_on_the_edition_are_permanent(status, error, permanent):
+    from news_channel.live.publisher import PublishRejected
+
+    publisher = CloudflarePublisher(
+        "https://staging.example",
+        "secret",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(status, json={"error": error})),
+    )
+    with pytest.raises(PublishError) as caught:
+        publisher._request("POST", "/api/publish", json={})
+    assert isinstance(caught.value, PublishRejected) is permanent

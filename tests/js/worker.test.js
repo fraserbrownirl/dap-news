@@ -782,3 +782,11 @@ test('emergency refresh promotes a fresh keep copy and 30-day expiry fails over 
     Date.now = origNow;
   }
 });
+
+
+test('unknown paths return 404 without an assets binding', async () => {
+  for (const path of ['/api/status', '/wp-login.php']) {
+    const response = await worker.fetch(new Request(`https://channel.test${path}`), { MEDIA: new FakeR2() });
+    assert.equal(response.status, 404);
+  }
+});

@@ -17,6 +17,26 @@ class PublishError(RuntimeError):
     pass
 
 
+class PublishRejected(PublishError):
+    """The coordinator will never accept this edition (stale, invalid or reused ID)."""
+
+
+def _error_detail(response: httpx.Response) -> str:
+    try:
+        return str(response.json().get("error") or "")[:200]
+    except (ValueError, AttributeError):
+        return ""
+
+
+def _is_permanent(status: int, detail: str) -> bool:
+    """Only verdicts on the edition itself; an occupied pending slot stays retryable."""
+    if status == 400:
+        return bool(detail)
+    return status == 409 and detail.startswith(
+        ("stale edition", "generation ID was already used")
+    )
+
+
 def media_type(name: str) -> str:
     lower = name.lower()
     # Python guesses audio/mp4a-latm for .m4a and may omit .webp; browsers expect standard types.
@@ -60,7 +80,11 @@ class CloudflarePublisher:
                 if response.status_code < 400:
                     return response
                 if response.status_code < 500:
-                    raise PublishError(f"Cloudflare {method} {path}: {response.status_code}")
+                    detail = _error_detail(response)
+                    message = f"Cloudflare {method} {path}: {response.status_code} {detail}".strip()
+                    if path == "/api/publish" and _is_permanent(response.status_code, detail):
+                        raise PublishRejected(message)
+                    raise PublishError(message)
                 last = PublishError(f"Cloudflare {method} {path}: {response.status_code}")
             except httpx.HTTPError as error:
                 last = error

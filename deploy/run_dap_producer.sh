@@ -10,8 +10,8 @@ OUTPUT_DIR="${OUTPUT_DIR:-output/air-robotics-full}"
 PUBLISH_URL="${PUBLISH_URL:-https://dap.news}"
 TOKEN_FILE="${TOKEN_FILE:-data/dap_news_production_token}"
 LANGUAGES="${LANGUAGES:-en,es,fr,de,pt,it,nl,pl,ru,uk,tr,ar,hi,ja,ko}"
-SPEECH_WORKERS="${SPEECH_WORKERS:-1}"
-SPEECH_THREADS="${SPEECH_THREADS:-4}"
+SPEECH_WORKERS="${SPEECH_WORKERS:-3}"
+SPEECH_THREADS="${SPEECH_THREADS:-2}"
 TEXT_WORKERS="${TEXT_WORKERS:-2}"
 ANIMATE_BEATS="${ANIMATE_BEATS:--1}"
 ANIMATE_EVERY="${ANIMATE_EVERY:-2}"
@@ -24,6 +24,8 @@ mkdir -p output/logs
 export PYTHONUNBUFFERED=1
 export PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 export QVAC_IMAGE_ENGINE="${QVAC_IMAGE_ENGINE:-flux3}"
+export QVAC_SPEECH_DEVICE="${QVAC_SPEECH_DEVICE:-gpu}"
+export QVAC_SPEECH_THREADS="${QVAC_SPEECH_THREADS:-$SPEECH_THREADS}"
 export QVAC_VIDEO_ENGINE="${QVAC_VIDEO_ENGINE:-world}"
 
 if [ ! -f "$TOKEN_FILE" ]; then
@@ -32,7 +34,7 @@ if [ ! -f "$TOKEN_FILE" ]; then
 fi
 
 while true; do
-  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) [supervisor] starting dap-news BBC adapt producer (21 pulses, ${LANGUAGES}, text-workers=${TEXT_WORKERS}, speech-workers=${SPEECH_WORKERS}x${SPEECH_THREADS}t overlap-speech, image=${QVAC_IMAGE_ENGINE}, video=${QVAC_VIDEO_ENGINE} every=${ANIMATE_EVERY} limit=${ANIMATE_BEATS})" >> output/logs/air-24-7.log
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) [supervisor] starting dap-news BBC adapt producer (21 pulses, ${LANGUAGES}, text-workers=${TEXT_WORKERS}, speech-workers=${SPEECH_WORKERS}x${SPEECH_THREADS}t ${QVAC_SPEECH_DEVICE} overlap-speech, image=${QVAC_IMAGE_ENGINE}, video=${QVAC_VIDEO_ENGINE} every=${ANIMATE_EVERY} limit=${ANIMATE_BEATS})" >> output/logs/air-24-7.log
   .venv/bin/news-channel air \
     --live \
     --broadcast-mode adapt \
