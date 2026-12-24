@@ -4,7 +4,8 @@ _Go-to-market. If it conflicts with the North Star in ATLAS.md, this file wins a
 
 ## Priorities (ranked)
 
-1.
+1. News pieces being distributed through as many channels as possible as often as possible
+2. Multi-language strategy
 
 ## This period's goal
 
@@ -12,7 +13,15 @@ _Go-to-market. If it conflicts with the North Star in ATLAS.md, this file wins a
 
 ## Channels
 
+Linkedin
+X
+Instagram
+Tiktok
+
 ## Pricing
+
+Sponsorships?
+Paid adverts
 
 ## Blockers
 
