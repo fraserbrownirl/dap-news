@@ -136,11 +136,17 @@ async function releaseWorld() {
 }
 
 // Supertonic defaults to every host CPU core, which starves CPU-quota containers.
-// QVAC_SPEECH_DEVICE=gpu offloads it; QVAC_SPEECH_THREADS caps its CPU threads.
+// QVAC_SPEECH_DEVICE=gpu offloads it, QVAC_SPEECH_THREADS caps its CPU threads,
+// and QVAC_SPEECH_STEPS overrides the inference steps.
 function speechPlacement() {
   const threads = Number.parseInt(process.env.QVAC_SPEECH_THREADS || '', 10);
+  const onGpu = process.env.QVAC_SPEECH_DEVICE === 'gpu';
+  const steps = Number.parseInt(process.env.QVAC_SPEECH_STEPS || '', 10);
   return {
-    ...(process.env.QVAC_SPEECH_DEVICE === 'gpu' ? { useGpu: true } : {}),
+    // At 5 steps CUDA speech is measurably less intelligible than CPU speech;
+    // 16 closes the gap and costs about 0.3 s per beat.
+    ttsNumInferenceSteps: steps > 0 ? steps : (onGpu ? 16 : 5),
+    ...(onGpu ? { useGpu: true } : {}),
     ...(threads > 0 ? { threads } : {}),
   };
 }
@@ -176,7 +182,6 @@ async function ensureSpeech(language, sampleRate, voice = 'F1') {
       language,
       voice,
       ttsSpeed: 1.0,
-      ttsNumInferenceSteps: 5,
       ...speechPlacement(),
       // Speech carries nothing audible above 12 kHz; 24 kHz halves the files.
       ...(sampleRate ? { outputSampleRate: sampleRate } : {}),

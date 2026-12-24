@@ -154,7 +154,7 @@ await unloadModel({ modelId: id });
 | Stage | Model | SDK constant | Role |
 |---|---|---|---|
 | Broadcast adaptation & localization | **Qwen3.5 9B** (Q4_K_M) | `QWEN3_5_9B_MULTIMODAL_Q4_K_M` | Adapts resolved primary posts, cleaned linked articles, and `also` reactions into full-depth BBC-style spoken broadcast beats with wordless visual briefs (`op: "adapt"`, skipping non-news promotional pages; `--broadcast-mode verbatim|summary` also available), then translates every beat without summarizing. |
-| Speech | **Supertonic 3** (Q8_0) | `TTS_MULTILINGUAL_SUPERTONIC3_Q8_0` | Synthesizes 24 kHz mono WAV per beat across Supertonic 3's 31 languages (`voice: F1`, 5 inference steps), parallelizable across languages with `--speech-workers N`. Runs on CPU by default; `QVAC_SPEECH_DEVICE=gpu` moves it to the GPU and `--speech-threads N` caps each worker's CPU threads. |
+| Speech | **Supertonic 3** (Q8_0) | `TTS_MULTILINGUAL_SUPERTONIC3_Q8_0` | Synthesizes 24 kHz mono WAV per beat across Supertonic 3's 31 languages (`voice: F1`, 5 inference steps on CPU or 16 on GPU, override with `QVAC_SPEECH_STEPS`), parallelizable across languages with `--speech-workers N`. Runs on CPU by default; `QVAC_SPEECH_DEVICE=gpu` moves it to the GPU and `--speech-threads N` caps each worker's CPU threads. |
 | Beat illustrations | **FLUX.2 Klein 4B** (Q4_0 + VAE) | `FLUX_2_KLEIN_4B_Q4_0`, `FLUX_2_KLEIN_4B_VAE` | Generates 768×768 editorial illustrations in 4 distilled steps (`guidance: 3.5`, `cfgScale: 1`), encoded to WebP (`quality 82`). |
 | Image text encoder | **Qwen3 4B** (Q4_K_M) | `QWEN3_4B_Q4_K_M` | Conditions FLUX.2 prompts inside `sdcpp-generation`. |
 | Animated beats (optional) | **ABot-World 0.5B** (`QVAC_VIDEO_ENGINE=world`) or **Wan 2.1 I2V 14B** | `ABOT_WORLD_0_5B_Q8_0`, `WAN2_1_I2V_14B_480P_Q4_K_M` | Optional post-image pass (`--animate-beats N`, or `-1` for every beat) generating silent H.264 MP4 motion loops shared across languages; still remains poster and fallback. |
@@ -410,7 +410,7 @@ curl --fail --silent -X POST https://dap.news/api/emergency/refresh \
   -d '{}'
 ```
 
-The supervisor runs Supertonic 3 on the GPU (`QVAC_SPEECH_DEVICE=gpu`, 3 workers, 2 CPU threads each). Keep an explicit thread cap on container hosts: by default each speech worker starts a thread per *host* core, which hits the container's CPU quota and thread limit. The log line `speech backend: gpu` confirms placement; `WARNING: GPU speech was requested but fell back to CPU` means editions will take hours. Set `QVAC_SPEECH_DEVICE=cpu SPEECH_WORKERS=1 SPEECH_THREADS=4` to go back to CPU speech.
+The supervisor runs Supertonic 3 on the GPU (`QVAC_SPEECH_DEVICE=gpu`, 3 workers, 2 CPU threads each). Do not lower the GPU's 16 inference steps to the CPU's 5: transcription tests showed clearly more errors in Arabic, German, and Japanese at 5. Keep an explicit thread cap on container hosts: by default each speech worker starts a thread per *host* core, which hits the container's CPU quota and thread limit. The log line `speech backend: gpu` confirms placement; `WARNING: GPU speech was requested but fell back to CPU` means editions will take hours. Set `QVAC_SPEECH_DEVICE=cpu SPEECH_WORKERS=1 SPEECH_THREADS=4` to go back to CPU speech.
 
 #### Inspect queue and logs
 
