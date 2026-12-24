@@ -300,3 +300,13 @@ def test_refused_edition_fails_alone_and_does_not_block_other_pulses(tmp_path):
     assert queue.states()[refused.id] == "failed"
     assert service.prepare_next(NOW) is True
     assert state.generation == other.id
+
+
+def test_first_poll_happens_even_just_after_boot(tmp_path, monkeypatch):
+    monkeypatch.setattr("news_channel.live.air.time.monotonic", lambda: 5.0)
+    polls = []
+    queue = EditionQueue(tmp_path / "queue.db")
+    service = AirService(queue, lambda: polls.append(1) or [], None, ChannelState())
+    service.tick(NOW)
+    service.tick(NOW)
+    assert polls == [1]

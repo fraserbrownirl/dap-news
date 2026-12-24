@@ -289,7 +289,7 @@ class AirService:
         self.poll_interval = poll_interval
         self.freshness_sec = freshness_sec
         self.stop_event = threading.Event()
-        self.last_poll = 0.0
+        self.last_poll = float("-inf")  # poll at once, even just after boot
         self.retry_after = 0.0
         self.previous_generation = state.generation
         self.editions_dir = Path(editions_dir) if editions_dir else None
