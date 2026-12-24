@@ -334,6 +334,10 @@ class _ArticleTextExtractor(HTMLParser):
                     "search",
                 ):
                     return True
+                if k == "class":
+                    # Utility classes such as "toc-visible:md:grid" describe layout
+                    # states, not what the container holds.
+                    value = " ".join(t for t in value.split() if not set(t) & set(":[("))
                 if _JUNK_ATTR_RE.search(value):
                     return True
         return False

@@ -694,3 +694,16 @@ def test_oversized_and_trickling_pages_are_abandoned(monkeypatch):
         monkeypatch.setattr(sources, "MAX_PAGE_SECONDS", -1.0)
         assert sources.fetch_web_page("https://slow.test/", client) is None
         assert len(sent) == 1
+
+
+def test_utility_classes_do_not_hide_the_article():
+    from news_channel.live.sources import extract_html_article
+
+    body = "The article body reports what happened in detail. " * 5
+    page = (
+        f'<main><div class="w-full toc-visible:md:grid-cols-10"><p>{body}</p></div>'
+        '<div class="toc md:block"><p>Contents list that should never be read aloud.</p></div></main>'
+    )
+    _title, text = extract_html_article(page)
+    assert "what happened in detail" in text
+    assert "Contents list" not in text
